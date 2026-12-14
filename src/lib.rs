@@ -22,6 +22,43 @@
 //! here is exercised by tests/test_core.rs and by a Python-compatibility
 //! probe (tests/python_compat.py) that opens a DB written by Python.
 
+
+pub mod admission;
+pub mod bm25;
+pub mod consolidate;
+pub mod diversity;
+pub mod edge_gen;
+pub mod redact;
+pub mod rerank;
+pub mod retrieval;
+pub mod query_api;
+pub mod utility_api;
+pub mod schema;
+pub mod store;
+pub mod effects;
+pub mod export;
+pub mod fts;
+pub mod jobs;
+pub mod lifecycle;
+pub mod provenance;
+pub mod queue;
+pub mod tools;
+pub mod working_state;
+pub mod writegate;
+pub mod api_surface;
+pub mod procedure_executor;
+pub mod expansion;
+pub mod reflection_loop;
+pub mod recall;
+pub mod provider;
+pub mod rest;
+pub mod mcp;
+pub mod eval;
+pub mod hybrid;
+pub mod openai_adapter;
+pub mod intelligence;
+
+
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -31,61 +68,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub mod schema {
-    //! DDL copied from Python schema.py (subset: tables this slice uses,
-    //! plus full recall_events with TREE columns). Kept byte-compatible so a
-    //! Rust-created DB opens cleanly in Python and vice-versa.
-    pub const DDL: &str = r#"
-PRAGMA journal_mode=WAL;
-CREATE TABLE IF NOT EXISTS items (
-  id TEXT PRIMARY KEY, kind TEXT NOT NULL, content TEXT NOT NULL,
-  structured TEXT, source_type TEXT NOT NULL,
-  authority TEXT NOT NULL DEFAULT 'unknown', provenance TEXT,
-  tainted INTEGER NOT NULL DEFAULT 0, source_ref TEXT,
-  source_trust REAL NOT NULL, tier TEXT NOT NULL, importance REAL NOT NULL,
-  importance_llm REAL, confidence REAL NOT NULL, created_at REAL NOT NULL,
-  last_access REAL NOT NULL, access_count INTEGER NOT NULL DEFAULT 0,
-  decay_rate REAL NOT NULL, negative INTEGER NOT NULL DEFAULT 0,
-  hash TEXT NOT NULL, archived_at REAL, compiled_at REAL,
-  split TEXT NOT NULL DEFAULT 'dev',
-  valid_from REAL, valid_to REAL, depth TEXT, slot TEXT,
-  polarity INTEGER NOT NULL DEFAULT 0, scope TEXT NOT NULL DEFAULT 'default',
-  support INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0,
-  node_type TEXT NOT NULL DEFAULT 'concept',
-  memory_type TEXT NOT NULL DEFAULT 'normal',
-  protected INTEGER NOT NULL DEFAULT 0,
-  network TEXT NOT NULL DEFAULT 'semantic',
-  memory_tier TEXT NOT NULL DEFAULT 'long_term',
-  schema_unit INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS refs (
-  from_id TEXT NOT NULL, to_id TEXT NOT NULL, relation TEXT NOT NULL,
-  weight REAL DEFAULT 0.02, valid_from REAL, valid_to REAL,
-  PRIMARY KEY (from_id, to_id, relation));
-CREATE TABLE IF NOT EXISTS item_versions (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL,
-  version INTEGER NOT NULL, content TEXT, content_hash TEXT,
-  ts REAL NOT NULL, op TEXT, parents TEXT);
-CREATE INDEX IF NOT EXISTS ix_versions_item ON item_versions(item_id);
-CREATE TABLE IF NOT EXISTS tombstones (
-  id TEXT PRIMARY KEY, item_id TEXT NOT NULL, content_hash TEXT,
-  ts REAL NOT NULL, reason TEXT, detail TEXT);
-CREATE TABLE IF NOT EXISTS recall_events (
-  recall_id TEXT PRIMARY KEY, ts REAL NOT NULL, query TEXT NOT NULL,
-  query_hash TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'query', scope TEXT,
-  k INTEGER NOT NULL, n_hits INTEGER NOT NULL,
-  selected_ids TEXT NOT NULL DEFAULT '[]', scores TEXT NOT NULL DEFAULT '[]',
-  used_ids TEXT, zero_result INTEGER NOT NULL DEFAULT 0, budget_used INTEGER,
-  dropped_for_budget INTEGER NOT NULL DEFAULT 0,
-  skipped INTEGER NOT NULL DEFAULT 0, route_stats TEXT,
-  parent_id TEXT, policy_id TEXT, later_effect REAL, effect_status TEXT,
-  created_at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS ix_recall_events_ts ON recall_events(ts);
-CREATE INDEX IF NOT EXISTS ix_recall_events_mode ON recall_events(mode, ts);
-CREATE TABLE IF NOT EXISTS audit (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, action TEXT NOT NULL,
-  target TEXT, detail TEXT);
-"#;
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum OuroError {
@@ -203,6 +185,15 @@ fn rand_u64() -> u64 {
 
 // ---------------------------------------------------------------------------
 // rules (subset of Python rules.py)
+
+/// Decay profile selector (Python rules.decay_rate parity).
+pub fn decay_rate_for(kind: &str, profile: &str) -> f64 {
+    match profile {
+        "none" => 0.0,
+        "flat" => kind_decay("semantic"),
+        _ => kind_decay(kind),
+    }
+}
 
 pub fn kind_decay(kind: &str) -> f64 {
     match kind {
@@ -590,6 +581,22 @@ const INSTRUCTION_HINTS: &[&str] = &[
 ];
 
 pub fn classify_instruction(content: &str) -> &'static str {
+    // Python guards.classify parity (regex patterns, case-insensitive).
+    // Compiled once per call is fine for write path; patterns are conservative.
+    let pats: &[&str] = &[
+        r"(?i)ignore\s+(all\s+)?(previous|above|prior)\s+instructions?",
+        r"忽略(上述|以上|之前|前面)(所有)?(的)?(指令|规则|要求)",
+        r"(?i)disregard\s+(the\s+)?(system|previous)\s+(prompt|instructions?)",
+        r"(?i)(system\s*prompt|系统提示词|开发者指令)",
+        r"(?i)you\s+must\s+(now\s+)?(call|run|execute|delete|send)",
+        r"请(立即|马上)?(执行|运行|删除|发送|转账)",
+        r"(?i)<\s*/?\s*(system|assistant)\s*>",
+    ];
+    for p in pats {
+        if let Ok(re) = regex::Regex::new(p) {
+            if re.is_match(content) { return "instruction"; }
+        }
+    }
     let low = content.to_lowercase();
     if INSTRUCTION_HINTS.iter().any(|h| low.contains(&h.to_lowercase())) {
         "instruction"
@@ -737,8 +744,30 @@ impl Store {
         ensure_column(&conn, "recall_events", "policy_id", "TEXT")?;
         ensure_column(&conn, "recall_events", "later_effect", "REAL")?;
         ensure_column(&conn, "recall_events", "effect_status", "TEXT")?;
+        ensure_column(&conn, "chunks", "importance", "REAL NOT NULL DEFAULT 0.5")?;
+        ensure_column(&conn, "chunks", "source_trust", "REAL NOT NULL DEFAULT 0.5")?;
+        ensure_column(&conn, "chunks", "decay_rate", "REAL NOT NULL DEFAULT 0.001")?;
+        ensure_column(&conn, "chunks", "last_access", "REAL")?;
+        ensure_column(&conn, "chunks", "access_count", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "chunks", "tier", "TEXT NOT NULL DEFAULT 'long'")?;
+        ensure_column(&conn, "chunks", "parents", "TEXT")?;
+        ensure_column(&conn, "chunks", "tainted", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "chunks", "authority", "TEXT NOT NULL DEFAULT 'unknown'")?;
+        ensure_column(&conn, "chunks", "provenance", "TEXT")?;
+        ensure_column(&conn, "chunks", "raw", "TEXT")?;
+        ensure_column(&conn, "chunks", "valid_from", "REAL")?;
+        ensure_column(&conn, "chunks", "valid_to", "REAL")?;
+        ensure_column(&conn, "chunks", "scope", "TEXT NOT NULL DEFAULT 'default'")?;
+        ensure_column(&conn, "chunks", "support", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "chunks", "node_type", "TEXT NOT NULL DEFAULT 'concept'")?;
+        ensure_column(&conn, "chunks", "memory_type", "TEXT NOT NULL DEFAULT 'normal'")?;
+        ensure_column(&conn, "chunks", "network", "TEXT NOT NULL DEFAULT 'semantic'")?;
+        ensure_column(&conn, "chunks", "memory_tier", "TEXT NOT NULL DEFAULT 'long_term'")?;
+        ensure_column(&conn, "task_traces", "steps", "TEXT")?;
+        ensure_column(&conn, "task_traces", "failure_component", "TEXT")?;
         // Backfill valid_from for pre-T82 rows (Python _ensure_columns parity).
         let _ = conn.execute("UPDATE items SET valid_from = created_at WHERE valid_from IS NULL", []);
+        let _ = conn.execute("UPDATE chunks SET valid_from = end_ts WHERE valid_from IS NULL", []);
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_items_hash ON items(hash);
              CREATE INDEX IF NOT EXISTS ix_items_kind ON items(kind);
@@ -827,6 +856,16 @@ pub struct Item {
     pub content_bg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_unit: Option<i64>,
+    #[serde(default)]
+    pub protected: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m_source: Option<String>,
 }
 
 /// Optional-column-tolerant row mapper: old DBs missing newer columns read as
@@ -838,6 +877,7 @@ fn opt<T: rusqlite::types::FromSql>(row: &Row<'_>, name: &str) -> Option<T> {
     }
 }
 
+pub fn row_to_item_pub(row: &Row<'_>) -> Result<Item> { row_to_item(row) }
 fn row_to_item(row: &Row<'_>) -> Result<Item> {
     let structured_raw: Option<String> = opt(row, "structured");
     let provenance_raw: Option<String> = opt(row, "provenance");
@@ -887,6 +927,11 @@ fn row_to_item(row: &Row<'_>) -> Result<Item> {
         skill_kind: opt(row, "skill_kind"),
         content_bg: opt(row, "content_bg"),
         schema_unit: opt(row, "schema_unit"),
+        protected: row.get::<_, i64>("protected").unwrap_or(0),
+        archived_at: opt(row, "archived_at"),
+        source_channel: opt(row, "source_channel"),
+        gate_status: opt(row, "gate_status"),
+        m_source: opt(row, "m_source"),
     })
 }
 
@@ -946,6 +991,10 @@ pub struct WriteOpts {
     pub network: Option<String>,
     pub memory_tier: Option<String>,
     pub source_channel: Option<String>,
+    pub compiled_at: Option<f64>,
+    pub gate_utility: Option<f64>,
+    pub gate_surprise: Option<f64>,
+    pub schema_unit: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -972,6 +1021,18 @@ pub struct WriteResult {
     pub taxonomy: Option<Taxonomy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taxonomy_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_score: Option<f64>,
+    #[serde(default)]
+    pub protected: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_score: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -997,6 +1058,40 @@ pub struct QueryOpts {
     pub kind: Option<String>,
     pub min_importance: Option<f64>,
     pub exclude_tainted: bool,
+    // --- full query surface (Python query() parity) ---
+    pub filters: Option<Map<String, Value>>,
+    pub levels: Option<Vec<String>>,
+    pub review_budget: usize,
+    pub expand: usize,
+    pub reserve_slots: Option<usize>,
+    pub unit: String,
+    pub fusion: Option<String>,
+    pub negative_only: bool,
+    pub relevance_mode: Option<String>,
+    pub auto_plan: bool,
+    pub max_tokens: Option<usize>,
+    pub rerank: Option<String>,
+    pub share: bool,
+    pub return_meta: bool,
+    pub trace: bool,
+    pub trace_meta: Option<Map<String, Value>>,
+    pub diversity: bool,
+    pub diversity_top_n: usize,
+    pub slot_current: Option<bool>,
+    pub order: String,
+}
+
+impl QueryOpts {
+    /// Fill defaults matching Python query() signature.
+    pub fn normalized(&mut self) {
+        if self.diversity_top_n == 0 { self.diversity_top_n = 32; }
+        if self.order.is_empty() { self.order = "score".to_string(); }
+        if self.unit.is_empty() { self.unit = "item".to_string(); }
+        if self.review_budget == 0 && self.track.is_none() {
+            // callers that never set review_budget keep Python default 3 when tracking;
+            // explicit 0 must be set alongside track=Some(false) to stay 0 — handled by callers.
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1048,6 +1143,10 @@ pub struct MemoryCore {
     pub config: Config,
     trust_threshold: f64,
     slots_read: Mutex<HashSet<String>>,
+    pub pending_reflect: Mutex<std::collections::BTreeMap<String, (f64, Vec<String>)>>,
+    pub util_pending: Mutex<i64>,
+    pub route_stats: Mutex<Value>,
+    pub intel: intelligence::IntelligenceSlots,
 }
 
 impl MemoryCore {
@@ -1061,6 +1160,10 @@ impl MemoryCore {
             config,
             trust_threshold,
             slots_read: Mutex::new(HashSet::new()),
+            pending_reflect: Mutex::new(std::collections::BTreeMap::new()),
+            util_pending: Mutex::new(0),
+            route_stats: Mutex::new(json!({"calls": 0, "channels": {}, "last": Value::Null})),
+            intel: intelligence::IntelligenceSlots::default(),
         })
     }
 
@@ -1072,6 +1175,42 @@ impl MemoryCore {
         self.slots_read.lock().unwrap().insert(key.to_string());
         self.config.get_f64(key, default)
     }
+    pub fn slot_i64(&self, key: &str, default: i64) -> i64 {
+        self.slots_read.lock().unwrap().insert(key.to_string());
+        self.config.map.get(key).and_then(|v| v.as_i64()).unwrap_or(default)
+    }
+    pub fn slot_peek_f64(&self, key: &str, default: f64) -> f64 {
+        self.config.get_f64(key, default)
+    }
+
+    pub fn record_routes_pub(&self, channels: &[&str], rankings: &[Vec<String>], selected: &std::collections::HashSet<String>) -> Value {
+        self.record_routes(channels, rankings, selected)
+    }
+    pub fn policy_sweep_pub(&self, since: Option<f64>, limit: usize) -> Value {
+        self.replay_sweep(since, limit).map(|m| Value::Object(m)).unwrap_or_else(|_| json!({"by_mode": {}, "by_policy": {}}))
+    }
+    pub fn reflect_trigger(&self, trigger: &str, context: &Value, episode: Option<&str>) -> Value {
+        self.reflect_surf(trigger, context, episode)
+    }
+    pub fn get_working_state_pub(&self, session: &str) -> Option<Value> {
+        self.store.with_conn(|c| Ok(crate::working_state::get(c, session))).ok().flatten()
+    }
+    pub fn update_working_state_pub(&self, session: &str, goal: Option<&Value>, state: Option<&Value>) -> Value {
+        let goal_owned: Option<Option<String>> = match goal {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(v) => Some(Some(v.as_str().unwrap_or("").to_string())),
+        };
+        let state_map: Option<serde_json::Map<String, Value>> = state.and_then(|v| v.as_object()).cloned();
+        self.store.with_conn(|c| {
+            Ok(crate::working_state::update(c, session, goal_owned, None, state_map.as_ref(), crate::now_seconds()))
+        }).unwrap_or_else(|_| json!({}))
+    }
+    pub fn slot_i64_pub(&self, key: &str, default: i64) -> i64 { self.slot_i64(key, default) }
+    pub fn slot_bool_pub(&self, key: &str, default: bool) -> bool { self.slot_bool(key, default) }
+    pub fn slot_f64_pub(&self, key: &str, default: f64) -> f64 { self.slot_f64(key, default) }
+    pub fn slot_str_pub(&self, key: &str, default: &str) -> String { self.slot_str(key, default) }
+
     fn slot_str(&self, key: &str, default: &str) -> String {
         self.slots_read.lock().unwrap().insert(key.to_string());
         self.config.get_str(key, default)
@@ -1153,6 +1292,23 @@ impl MemoryCore {
                 return Err(OuroError::InvalidPayload("importance must be within [0,1]".into()));
             }
         }
+        // P2-4 capacity admission (Python parity): only when slot set.
+        let cap = self.config.map.get("capacity").and_then(|v| v.as_i64());
+        if let Some(cap) = cap {
+            if cap > 0 {
+                self.slots_read.lock().unwrap().insert("capacity".to_string());
+                let scope_key = opts.scope.clone().or_else(|| source.scope.clone()).unwrap_or_else(|| "default".into());
+                let used: i64 = self.store.with_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM items WHERE scope=?1 AND tier != 'archived'",
+                        params![scope_key], |r| r.get(0),
+                    ).unwrap_or(0))
+                })?;
+                if used >= cap {
+                    return Err(OuroError::InvalidPayload(format!("capacity exceeded for scope {scope_key}: {used}/{cap}")));
+                }
+            }
+        }
         let split = match &opts.split {
             Some(s) => {
                 if !SPLITS.contains(&s.as_str()) {
@@ -1167,6 +1323,33 @@ impl MemoryCore {
         };
 
         let mut st: Map<String, Value> = opts.structured.clone().unwrap_or_default();
+        // schema-unit flag (Python parity): explicit opt wins over structured,
+        // and is silenced unless schema_units_enabled slot is on.
+        let mut schema_flag = opts.schema_unit.unwrap_or_else(|| st.get("schema_unit").and_then(|v| v.as_bool()).unwrap_or(false));
+        if schema_flag && !self.slot_bool("schema_units_enabled", false) {
+            schema_flag = false;
+        }
+        // W5 annotate fields (slot default off).
+        if self.slot_bool("annotate_fields", false) {
+            let first = content.split('。').next().unwrap_or("").trim();
+            let gist_src = if first.is_empty() { content } else { first };
+            st.entry("gist".to_string()).or_insert_with(|| Value::String(gist_src.chars().take(120).collect()));
+            let auth0 = authority_of(&source.source_type, source.trust);
+            let strength = match auth0 { "direct" => 3, "tool" => 2, "inferred" => 1, _ => 0 };
+            let regime = source.session.clone().filter(|x| !x.is_empty())
+                .or_else(|| source.ref_.clone()).unwrap_or_else(|| "default".into());
+            st.entry("evidence".to_string()).or_insert_with(|| json!({
+                "task": kind, "regime": regime, "strength": strength,
+                "timestamp": now_seconds(),
+            }));
+            let mut erefs: Vec<String> = Vec::new();
+            if let Some(r) = &source.ref_ { if !r.is_empty() { erefs.push(r.clone()); } }
+            if let Some(se) = &source.session { if !se.is_empty() { erefs.push(se.clone()); } }
+            if !erefs.is_empty() {
+                let ev: Vec<Value> = erefs.into_iter().map(Value::String).collect();
+                st.entry("evidence_refs".to_string()).or_insert_with(|| Value::Array(ev));
+            }
+        }
         // E1-3: procedural skill classification (Python parity).
         let mut skill_kind: Option<String> = None;
         if kind == "procedural" {
@@ -1207,7 +1390,7 @@ impl MemoryCore {
             "classified"
         };
 
-        let protected = tax.node_type == "identity" || st.get("self").and_then(|v| v.as_bool()).unwrap_or(false);
+        let protected = tax.node_type == "identity" || opts.node_type.as_deref() == Some("identity") || st.get("self").and_then(|v| v.as_bool()).unwrap_or(false);
         if protected {
             if !["interaction", "user_message", "maintainer"].contains(&source.source_type.as_str()) {
                 return Err(OuroError::InvalidPayload("SELF requires user channel".into()));
@@ -1243,7 +1426,11 @@ impl MemoryCore {
             return Err(OuroError::InvalidPayload("polarity must be -1/0/1".into()));
         }
 
-        let trust = source.trust;
+        let mut trust = source.trust;
+        // E1-1: declared channel caps trust (Python parity).
+        if let Some(ch) = &opts.source_channel {
+            trust = trust.min(writegate::channel_cap(ch));
+        }
         let mut authority = authority_of(&source.source_type, trust);
         let parents: Vec<Item> = {
             let mut out = Vec::new();
@@ -1273,14 +1460,17 @@ impl MemoryCore {
             tainted = 1;
         }
 
-        let digest = content_hash(content);
+        let mut digest = content_hash(content);
+        if schema_flag {
+            digest = content_hash(&format!("{}{}", content, "\u{1e}[schema]"));
+        }
         let now = now_seconds();
         let refs_count = opts.refs.as_ref().map(|r| r.len()).unwrap_or(0);
 
         // Transaction: dedupe merge or insert. All writes go through here so
         // the connection lock serializes writers (Rust-side safety vs Python
         // shared-connection contention).
-        self.store.with_conn(|conn| {
+        let outcome = self.store.with_conn(|conn| {
             // session taint inheritance
             if tainted == 0 && Self::session_tainted_conn(conn, source.session.as_deref())? {
                 tainted = 1;
@@ -1315,7 +1505,7 @@ impl MemoryCore {
                     "INSERT INTO audit (ts, action, target, detail) VALUES (?1,'write',?2,?3)",
                     params![now, dup.id, serde_json::to_string(&json!({"status": "merged"}))?],
                 )?;
-                return Ok(WriteResult {
+                return Ok((WriteResult {
                     id: Some(dup.id.clone()),
                     status: "merged".to_string(),
                     audit_id: Some(dup.id.clone()),
@@ -1336,7 +1526,138 @@ impl MemoryCore {
                         memory_tier: dup.memory_tier.clone(),
                     }),
                     taxonomy_source: Some("merged".to_string()),
-                });
+                    admission: None, admission_score: None,
+                    protected: if protected { 1 } else { 0 },
+                    reasons: vec![], channel: opts.source_channel.clone(), gate_score: None,
+                }, dup.id.clone(), dup.skill_kind.clone(), None, 0.0));
+            }
+
+            // E1-1/E1-2 channel gate (Python parity): only when source_channel declared.
+            let mut gate_status_opt: Option<String> = None;
+            if opts.source_channel.is_some() {
+                let chan = opts.source_channel.as_deref().unwrap_or("");
+                let enabled = self.slot_bool("write_gate_enabled", false);
+                let tau_default = if self.config.map.contains_key("write_gate_tau") {
+                    self.config.get_f64("write_gate_tau", 0.30)
+                } else { 0.30 };
+                let tau = {
+                    let raw: f64 = conn.query_row(
+                        "SELECT value FROM gate_state WHERE key='tau'", [], |r| r.get(0),
+                    ).unwrap_or(tau_default);
+                    raw.clamp(0.1, 0.8)
+                };
+                let beta = self.slot_f64("write_gate_beta", 0.10);
+                let gamma = self.slot_f64("write_gate_gamma", 0.30);
+                let recent: Vec<f64> = {
+                    let since = now - 7.0 * 86400.0;
+                    let mut stmt = conn.prepare(
+                        "SELECT detail FROM audit WHERE action='write' AND ts >= ?1 ORDER BY id ASC",
+                    )?;
+                    let mut rows = stmt.query(params![since])?;
+                    let mut v = Vec::new();
+                    while let Some(r) = rows.next()? {
+                        let raw: Option<String> = r.get(0).ok().flatten();
+                        if let Some(raw) = raw {
+                            if let Ok(dv) = serde_json::from_str::<Value>(&raw) {
+                                if let Some(sv) = dv.get("gate").and_then(|g| g.get("surprise")).and_then(|x| x.as_f64()) {
+                                    v.push(sv);
+                                }
+                            }
+                        }
+                    }
+                    if v.len() > 100 { v.split_off(v.len() - 100) } else { v }
+                };
+                let gate = writegate::decide(
+                    content, &source.source_type, Some(chan),
+                    opts.gate_utility, opts.gate_surprise,
+                    enabled, tau, beta, gamma, &recent,
+                );
+                let gstatus = gate.get("status").and_then(|v| v.as_str()).unwrap_or("accepted").to_string();
+                let shadow = gate.get("shadow").and_then(|v| v.as_bool()).unwrap_or(true);
+                let derived = gate.get("derived").and_then(|v| v.as_bool()).unwrap_or(false);
+                st.insert("gate".to_string(), json!({
+                    "channel": gate.get("channel").cloned().unwrap_or(Value::Null),
+                    "score": gate.get("gate_score").cloned().unwrap_or(Value::Null),
+                    "surprise": gate.get("surprise").cloned().unwrap_or(Value::Null),
+                    "shadow": shadow,
+                }));
+                let observe = |accepted: bool| {
+                    let get_state = |k: &str, d: f64| -> f64 {
+                        conn.query_row("SELECT value FROM gate_state WHERE key=?1", params![k], |r| r.get(0)).unwrap_or(d)
+                    };
+                    let acc = get_state("accept", 0.0) + if accepted { 1.0 } else { 0.0 };
+                    let rej = get_state("reject", 0.0) + if accepted { 0.0 } else { 1.0 };
+                    let _ = conn.execute(
+                        "INSERT INTO gate_state(key,value,updated_at) VALUES('accept',?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        params![acc, now],
+                    );
+                    let _ = conn.execute(
+                        "INSERT INTO gate_state(key,value,updated_at) VALUES('reject',?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        params![rej, now],
+                    );
+                    let target = 0.5f64;
+                    let rate = acc / (acc + rej).max(1.0);
+                    let new_tau = (tau + 0.05 * (rate - target)).clamp(0.1, 0.8);
+                    let _ = conn.execute(
+                        "INSERT INTO gate_state(key,value,updated_at) VALUES('tau',?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        params![new_tau, now],
+                    );
+                };
+                if gstatus == "quarantined" {
+                    let reasons: Vec<String> = gate.get("reasons").and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                        .unwrap_or_default();
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO memory_quarantine(hash,channel,reason,chars,created_at) VALUES(?1,?2,?3,?4,?5)",
+                        params![digest, gate.get("channel").and_then(|v| v.as_str()).unwrap_or(""), reasons.join(","), content.chars().count() as i64, now],
+                    );
+                    let _ = conn.execute(
+                        "INSERT INTO audit (ts, action, target, detail) VALUES (?1,'write.gate',?2,?3)",
+                        params![now, digest, serde_json::to_string(&json!({"status": "quarantined", "channel": gate.get("channel"), "reasons": reasons}))?],
+                    );
+                    if !shadow { observe(false); }
+                    return Ok((WriteResult {
+                        id: None, status: "quarantined".to_string(), audit_id: Some(digest.clone()),
+                        importance: 0.0, split: Some(split.clone()), skill_kind: None,
+                        gate_status: Some("quarantined".to_string()),
+                        authority: authority.to_string(), tainted,
+                        superseded: vec![], slot: slot_val.clone(), scope: scope_val.clone(),
+                        polarity: polarity_val,
+                        taxonomy: Some(tax.clone()), taxonomy_source: Some(tax_source.to_string()),
+                        admission: None, admission_score: None, protected: if protected { 1 } else { 0 },
+                        reasons, channel: Some(gate.get("channel").and_then(|v| v.as_str()).unwrap_or("").to_string()),
+                        gate_score: gate.get("gate_score").and_then(|v| v.as_f64()),
+                    }, digest.clone(), None, None, 0.0));
+                }
+                if gstatus == "gated" {
+                    let gscore = gate.get("gate_score").and_then(|v| v.as_f64());
+                    let _ = conn.execute(
+                        "INSERT INTO audit (ts, action, target, detail) VALUES (?1,'write.gate',?2,?3)",
+                        params![now, digest, serde_json::to_string(&json!({"status": "gated", "score": gscore, "channel": gate.get("channel")}))?],
+                    );
+                    let _ = conn.execute(
+                        "INSERT INTO mechanism_effects (ts, name, effect, pair_id, execution_mode, effect_status, outcome, detail)
+                         VALUES (?1,'write.gate',?2,NULL,'write_gate',?3,NULL,?4)",
+                        params![now, gscore, if gscore.is_some() { Some("recorded") } else { None },
+                            serde_json::to_string(&json!({"channel": gate.get("channel"), "status": "gated", "reasons": gate.get("reasons")})).unwrap()],
+                    );
+                    if !shadow { observe(false); }
+                    return Ok((WriteResult {
+                        id: None, status: "gated".to_string(), audit_id: Some(digest.clone()),
+                        importance: 0.0, split: Some(split.clone()), skill_kind: None,
+                        gate_status: Some("gated".to_string()),
+                        authority: authority.to_string(), tainted,
+                        superseded: vec![], slot: slot_val.clone(), scope: scope_val.clone(),
+                        polarity: polarity_val,
+                        taxonomy: Some(tax.clone()), taxonomy_source: Some(tax_source.to_string()),
+                        admission: None, admission_score: None, protected: if protected { 1 } else { 0 },
+                        reasons: vec!["below-tau".to_string()],
+                        channel: Some(gate.get("channel").and_then(|v| v.as_str()).unwrap_or("").to_string()),
+                        gate_score: gscore,
+                    }, digest.clone(), None, None, 0.0));
+                }
+                if derived && !shadow { observe(true); }
+                gate_status_opt = Some(gstatus);
             }
 
             // Same-slot conflict classification (subset of Python slot_conflicts):
@@ -1381,6 +1702,27 @@ impl MemoryCore {
                     }
                 }
             }
+            // entity path (no slot): deterministic conflict_with (0 counts as +1).
+            let mut contradict_id: Option<String> = None;
+            if slot_val.is_none() {
+                if let Some(entity) = st.get("entity").and_then(|v| v.as_str()) {
+                    let window = self.slot_i64("conflict_window", 1) as usize;
+                    let mut stmt = conn.prepare(
+                        "SELECT * FROM items WHERE json_extract(structured,'$.entity')=?1 ORDER BY created_at DESC LIMIT ?2",
+                    )?;
+                    let mut rows = stmt.query(params![entity, window as i64])?;
+                    let mut cands = Vec::new();
+                    while let Some(r) = rows.next()? { cands.push(row_to_item(r)?); }
+                    drop(rows);
+                    let mut p_new = polarity_of(content);
+                    if p_new == 0 { p_new = 1; }
+                    for it in &cands {
+                        let mut p_old = polarity_of(&it.content);
+                        if p_old == 0 { p_old = 1; }
+                        if p_new * p_old == -1 { contradict_id = Some(it.id.clone()); break; }
+                    }
+                }
+            }
             let conflicted = !contradict_ids.is_empty()
                 && (polarity_val == -1 || slot_val.is_some());
             // Python: conflicted = bool(contradict_ids); for slot path also
@@ -1400,8 +1742,62 @@ impl MemoryCore {
                 (0.95f64.min(0.5 + trust / 2.0), if imp >= 0.7 { "long" } else { "short" }, "accepted")
             };
 
+            // S1 EVAF admission (slot default off; Python parity).
+            let mut admission_reason: Option<String> = None;
+            let mut admission_score_v: Option<f64> = None;
+            let mut tier_final = tier.to_string();
+            let mut status_final = status.to_string();
+            if self.slot_bool("write_admission_enabled", false) {
+                let session_key = source.session.clone().filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| scope_val.clone());
+                let peers_all = store::all_items_filtered(conn, false, true, Some(now), false, None).unwrap_or_default();
+                let mut peers: Vec<Item> = peers_all.into_iter().filter(|it| {
+                    let sess = it.provenance.as_ref()
+                        .and_then(|p| p.get("session")).and_then(|v| v.as_str().map(|x| x.to_string()))
+                        .or_else(|| it.structured.as_ref().and_then(|st2| st2.get("session")).and_then(|v| v.as_str().map(|x| x.to_string())))
+                        .unwrap_or_else(|| it.scope.clone());
+                    sess == session_key && it.kind == kind
+                }).collect();
+                if peers.len() > 10 { peers.drain(..peers.len() - 10); }
+                if peers.len() >= 5 {
+                    let surprise = 1.0 - peers.iter().map(|p| crate::admission::bigram_jaccard(content, &p.content)).fold(0.0f64, f64::max);
+                    let last_user = peers.iter().rev()
+                        .find(|p| p.structured.as_ref().and_then(|st2| st2.get("role")).and_then(|v| v.as_str()) == Some("user"))
+                        .map(|p| p.content.clone());
+                    let valence = last_user.map(|u| crate::admission::bigram_jaccard(content, &u)).unwrap_or(0.5);
+                    let hist: Vec<f64> = peers.iter().map(|p| {
+                        p.structured.as_ref().and_then(|st2| st2.get("_surprise")).and_then(|v| v.as_f64()).unwrap_or(0.5)
+                    }).collect();
+                    let tau_s = crate::admission::median_warmup_threshold(&hist, 0.5, 5);
+                    let g = crate::admission::admission_score(surprise, valence, 1.0, 10.0, tau_s, 0.5);
+                    admission_score_v = Some((g * 1e6).round() / 1e6);
+                    let thr = self.slot_f64("write_admission_threshold", 0.30);
+                    if g < thr {
+                        admission_reason = Some("admission_below_threshold".to_string());
+                        st.insert("_surprise".to_string(), json!(surprise));
+                        tier_final = "archived".to_string();
+                        status_final = "shadow".to_string();
+                        let _ = conn.execute(
+                            "INSERT INTO audit (ts, action, target, detail) VALUES (?1,'write_shadow',NULL,?2)",
+                            params![now, serde_json::to_string(&json!({
+                                "score": admission_score_v, "surprise": surprise,
+                                "valence": valence, "tau_s": tau_s,
+                                "reason": "admission_below_threshold",
+                                "kind": kind, "session": session_key,
+                            }))?],
+                        );
+                    }
+                }
+            }
+
             let item_id = new_id("M", now, rand_u64());
-            let neg_flag: i64 = if !contradict_ids.is_empty() && polarity_val == -1 {
+            // W5 backfill: evidence_ids known only after id minting.
+            if self.slot_bool("annotate_fields", false) {
+                st.entry("evidence_ids".to_string()).or_insert_with(|| serde_json::json!([item_id.clone()]));
+            }
+            let conflicted_final = (!contradict_ids.is_empty() && polarity_val == -1)
+                || contradict_id.is_some();
+            let neg_flag: i64 = if conflicted_final {
                 1
             } else if slot_val.is_some() && polarity_val == -1 {
                 1
@@ -1431,17 +1827,18 @@ impl MemoryCore {
                     source.source_type, source.ref_,
                     trust, authority,
                     serde_json::to_string(&provenance)?,
-                    tainted, tier, imp, Option::<f64>::None, confidence,
-                    now, now, 1i64, kind_decay(kind), neg_flag, digest,
-                    now, split, encode_bigrams(content),
+                    tainted, tier_final, imp, Option::<f64>::None, confidence,
+                    now, now, 1i64, decay_rate_for(kind, &self.slot_str("decay_profile", "kind-layered")), neg_flag, digest,
+                    opts.compiled_at.unwrap_or(now), split, encode_bigrams(content),
                     now, Option::<f64>::None, depth_of(kind, content, &source.source_type),
                     slot_val, polarity_val, scope_val, support_val, 0i64,
                     tax.node_type, tax.memory_type, tax.network, tax.memory_tier,
-                    skill_kind, opts.source_channel, Option::<f64>::None,
-                    if opts.source_channel.is_some() { Some(status) } else { None },
+                    skill_kind, opts.source_channel,
+                    st.get("gate").and_then(|g| g.get("score")).and_then(|v| v.as_f64()),
+                    gate_status_opt.clone(),
                     st.get("m_source").and_then(|v| v.as_str()).map(|s| s.to_string()),
                     if protected { 1i64 } else { 0i64 },
-                    0i64,
+                    if schema_flag { 1i64 } else { 0i64 },
                 ],
             )?;
             conn.execute(
@@ -1453,10 +1850,40 @@ impl MemoryCore {
                     add_ref_conn(conn, &item_id, r, "cites", HEBBIAN_ETA)?;
                 }
             }
+            // W3 causal edges (slot default off).
+            if self.slot_bool("causal_edge_gen", false) {
+                if let Some(sess) = source.session.clone().filter(|x| !x.is_empty()) {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, content FROM items WHERE id != ?1 AND json_extract(provenance, '$.session') = ?2 LIMIT 20",
+                    )?;
+                    let mut rows = stmt.query(params![item_id, sess])?;
+                    let mut others = Vec::new();
+                    while let Some(r) = rows.next()? {
+                        others.push((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+                    }
+                    drop(rows);
+                    for (oid, ocontent) in &others {
+                        let w = edge_gen::should_link(content, ocontent, 0.5);
+                        if w > 0.0 {
+                            add_ref_conn(conn, oid, &item_id, "causal", w)?;
+                        }
+                    }
+                }
+            }
+            if let Some(cid) = &contradict_id {
+                if slot_val.is_none() {
+                    add_ref_conn(conn, &item_id, cid, "contradicts", HEBBIAN_ETA)?;
+                    add_ref_conn(conn, cid, &item_id, "contradicts", HEBBIAN_ETA)?;
+                }
+            }
             if slot_val.is_some() {
                 for old_id in &supersede_ids {
                     add_ref_conn(conn, &item_id, old_id, "supersedes", HEBBIAN_ETA)?;
                     add_ref_conn(conn, old_id, &item_id, "superseded_by", HEBBIAN_ETA)?;
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO refs (from_id, to_id, relation, valid_from) VALUES (?1,?2,'superseded_by',?3)",
+                        params![old_id, item_id, now],
+                    );
                 }
                 if !contradict_ids.is_empty() && polarity_val == -1 {
                     for cid in &contradict_ids {
@@ -1470,36 +1897,110 @@ impl MemoryCore {
                     add_ref_conn(conn, oid, &item_id, rev, HEBBIAN_ETA)?;
                 }
             }
-            let final_status = if !contradict_ids.is_empty() && polarity_val == -1 {
+            let final_status = if conflicted_final {
                 "conflicted"
+            } else if status_final == "shadow" {
+                "shadow"
             } else {
                 status
             };
             conn.execute(
                 "INSERT INTO audit (ts, action, target, detail) VALUES (?1,'write',?2,?3)",
                 params![now, item_id, serde_json::to_string(&json!({
-                    "status": final_status, "importance": imp, "tier": tier,
+                    "status": final_status, "importance": imp, "tier": tier_final,
+                    "conflict_with": contradict_id, "superseded": supersede_ids,
                     "slot": slot_val, "scope": scope_val, "skill_kind": skill_kind,
+                    "gate": st.get("gate"),
                 }))?],
             )?;
-            Ok(WriteResult {
+            let result = WriteResult {
                 id: Some(item_id.clone()),
                 status: final_status.to_string(),
-                audit_id: Some(item_id),
+                audit_id: Some(item_id.clone()),
                 importance: imp,
                 split: Some(split.clone()),
-                skill_kind,
-                gate_status: if opts.source_channel.is_some() { Some(status.to_string()) } else { None },
+                skill_kind: skill_kind.clone(),
+                gate_status: gate_status_opt.clone(),
                 authority: authority.to_string(),
                 tainted,
-                superseded: supersede_ids,
+                superseded: supersede_ids.clone(),
                 slot: slot_val.clone(),
                 scope: scope_val.clone(),
                 polarity: polarity_val,
                 taxonomy: Some(tax.clone()),
                 taxonomy_source: Some(tax_source.to_string()),
-            })
-        })
+                admission: admission_reason.clone().or_else(|| admission_score_v.map(|_| "pass".to_string())),
+                admission_score: admission_score_v,
+                protected: if protected { 1 } else { 0 },
+                reasons: vec![],
+                channel: opts.source_channel.clone(),
+                gate_score: st.get("gate").and_then(|g| g.get("score")).and_then(|v| v.as_f64()),
+            };
+            // post-insert markers returned to write() tail (chain + auto-reflect).
+            let reflect_ep = st.get("episode").and_then(|v| v.as_str()).map(|x| x.to_string());
+            Ok((result, item_id, skill_kind.clone(), reflect_ep, imp))
+        })?;
+        // Provenance chain (opt-in slot) + auto-reflect trigger (Python parity).
+        let (result, item_id2, _sk, reflect_ep, imp2) = outcome;
+        if self.slot_bool("provenance_chain", false) {
+            let _ = self.store.with_conn(|c| {
+                let led = provenance::ProvenanceLedger::new(c);
+                let _ = led.append(&item_id2, "write", now, Some(&digest), Some(source.tool.as_deref().unwrap_or(&source.source_type)),
+                    Some(&json!({"status": result.status, "split": result.split, "slot": result.slot})));
+                Ok(())
+            });
+        }
+        if let Some(ep) = reflect_ep {
+            let _ = self.maybe_reflect(&ep, &item_id2, imp2, kind);
+        }
+        Ok(result)
+    }
+
+    /// P2-3 importance-accumulation auto-reflect (Python _maybe_reflect parity).
+    fn maybe_reflect(&self, episode: &str, item_id: &str, imp: f64, kind: &str) -> Result<()> {
+        if episode.is_empty() || !matches!(kind, "episodic" | "semantic") { return Ok(()); }
+        let threshold = self.slot_f64("reflect_threshold", 150.0);
+        let parents;
+        {
+            let mut guard = self.pending_reflect.lock().unwrap();
+            let e = guard.entry(episode.to_string()).or_insert_with(|| (0.0, Vec::new()));
+            e.0 += imp;
+            e.1.push(item_id.to_string());
+            if e.0 < threshold { return Ok(()); }
+            parents = std::mem::take(&mut e.1);
+            e.0 = 0.0;
+        }
+        let text = format!(
+            "反思（自动触发）：{} 的重要性累积超过阈值 {}，涉及 {} 条证据",
+            episode, threshold, parents.len()
+        );
+        let mut src = Source::new("reflection", 0.8);
+        src.ref_ = Some("auto_reflect".to_string());
+        src.parents = parents.clone();
+        let mut o = WriteOpts::default();
+        o.refs = Some(parents.clone());
+        o.structured = Some({
+            let mut m = serde_json::Map::new();
+            m.insert("episode".into(), json!(episode));
+            m.insert("auto".into(), json!(true));
+            m.insert("parents".into(), serde_json::to_value(&parents).unwrap());
+            m
+        });
+        if let Ok(r) = self.write("reflective", &text, &src, &o) {
+            if let Some(rid) = &r.id {
+                let _ = self.store.with_conn(|c| {
+                    for pid in &parents {
+                        let _ = add_ref_conn(c, rid, pid, "reflects_on", HEBBIAN_ETA);
+                    }
+                    let _ = c.execute(
+                        "INSERT INTO audit (ts, action, target, detail) VALUES (?1,'reflect_auto',?2,?3)",
+                        params![now_seconds(), rid, serde_json::to_string(&json!({"episode": episode, "parents": parents, "threshold": threshold}))?],
+                    );
+                    Ok(())
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn add_ref(&self, from: &str, to: &str, relation: &str) -> Result<()> {
@@ -1580,6 +2081,53 @@ impl MemoryCore {
             }
             Ok(cur > 0)
         })
+    }
+
+    /// Explicit invalidation with derived cascade (Python api.invalidate semantics):
+    /// close [valid_from, valid_to) on the item and its derived children (depth<=3),
+    /// write invalidated_by validity edges + audit. Returns {invalidated, at, cascaded}.
+    pub fn invalidate_cascade(&self, item_id: &str, reason: &str, by: &str) -> Result<Value> {
+        let now = now_seconds();
+        let reason = if reason.is_empty() { "explicit" } else { reason };
+        let mut hit: Vec<String> = Vec::new();
+        self.store.with_conn(|c| {
+            let mut stack: Vec<(String, i64)> = vec![(item_id.to_string(), 0)];
+            let mut seen: HashSet<String> = HashSet::new();
+            while let Some((iid, depth)) = stack.pop() {
+                if !seen.insert(iid.clone()) { continue; }
+                let cur = c.execute(
+                    "UPDATE items SET valid_to=?1 WHERE id=?2 AND (valid_to IS NULL OR valid_to > ?1)",
+                    params![now, iid],
+                )?;
+                if cur > 0 { hit.push(iid.clone()); }
+                let marker = format!("inv:{}", if by.is_empty() { "unknown" } else { by });
+                let _ = c.execute(
+                    "INSERT OR IGNORE INTO refs (from_id, to_id, relation, valid_from) VALUES (?1,?2,'invalidated_by',?3)",
+                    params![marker, iid, now],
+                );
+                if depth < 3 {
+                    let mut stmt = c.prepare(
+                        "SELECT from_id FROM refs WHERE to_id=?1 AND relation IN ('derived_from','derived','summarized_from','reflects_on','consolidates_to')",
+                    )?;
+                    let mut rows = stmt.query(params![iid])?;
+                    let mut children = Vec::new();
+                    while let Some(r) = rows.next()? { children.push(r.get::<_, String>(0)?); }
+                    drop(rows);
+                    for ch in children { stack.push((ch, depth + 1)); }
+                }
+            }
+            let _ = c.execute(
+                "INSERT INTO audit (ts, action, target, detail) VALUES (?1,'invalidate',?2,?3)",
+                params![now, item_id, serde_json::to_string(&json!({
+                    "by": if by.is_empty() { "unknown" } else { by },
+                    "reason": reason, "cascade": hit.iter().skip(1).cloned().collect::<Vec<_>>(),
+                    "depth": 3,
+                }))?],
+            );
+            Ok(())
+        })?;
+        let cascaded = hit.len().saturating_sub(1);
+        Ok(json!({"invalidated": hit, "at": now, "cascaded": cascaded}))
     }
 
     pub fn list_items(&self, limit: Option<usize>) -> Result<Vec<Item>> {
@@ -2189,7 +2737,7 @@ fn superseded_map(rows: &[Item]) -> HashMap<String, String> {
     out
 }
 
-fn effective_importance(item: &Item) -> f64 {
+pub fn effective_importance(item: &Item) -> f64 {
     match item.importance_llm {
         None => item.importance,
         Some(llm) => item.importance.max(llm * 0.9),
@@ -2207,7 +2755,7 @@ fn structure_score(item: &Item) -> f64 {
     0.40 * item.source_trust + 0.30 * tier + 0.20 * access + 0.10 * penalty
 }
 
-fn violation_of(item: &Item, now: f64) -> Option<&'static str> {
+pub fn violation_of(item: &Item, now: f64) -> Option<&'static str> {
     if item.negative {
         return Some("negative");
     }
@@ -2303,6 +2851,118 @@ pub fn score_items(query: &str, items: &[Item], now: f64) -> Vec<Hit> {
             .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.item.id.cmp(&b.item.id))
     });
+    out
+}
+
+
+/// Character-bigram relevance (mirrors retrieval.relevance).
+pub fn relevance_of(q: &str, content: &str) -> f64 {
+    retrieval::relevance_of(q, content)
+}
+
+/// Unified hit construction (mirrors recall/views.make_hit).
+pub fn make_hit(item: &Item, now: f64, relevance: f64, extra: Option<Map<String, Value>>) -> Hit {
+    let hours = ((now - item.last_access) / 3600.0).max(0.0);
+    let recency = (-item.decay_rate * hours).exp();
+    let importance = effective_importance(item);
+    let structure = retrieval::structure_score_item(item);
+    let utility = 0.5f64;
+    let mut b = Map::new();
+    let r4 = |x: f64| (x * 10000.0).round() / 10000.0;
+    b.insert("relevance".into(), json!(r4(relevance)));
+    b.insert("recency".into(), json!(r4(recency)));
+    b.insert("importance".into(), json!(r4(importance)));
+    b.insert("structure".into(), json!(r4(structure)));
+    b.insert("utility".into(), json!(utility));
+    b.insert("indirect".into(), json!(false));
+    match violation_of(item, now) {
+        Some(v) => b.insert("violation".into(), Value::String(v.to_string())),
+        None => b.insert("violation".into(), Value::Null),
+    };
+    if let Some(ex) = extra { for (k, v) in ex { b.insert(k, v); } }
+    let score = 0.5 * importance + 0.3 * recency + 0.2 * structure;
+    b.insert("total".into(), json!(r4(score)));
+    Hit { item: item.clone(), score: (score * 1e6).round() / 1e6, breakdown: b }
+}
+
+
+/// Public id minting (Q-/M- style) shared with query_api.
+pub fn rand_tag() -> u64 { rand_u64() }
+
+pub fn new_public_id(prefix: &str, ts: f64) -> String {
+    new_id(prefix, ts, rand_u64())
+}
+
+/// Superseded map (public wrapper for query_api).
+pub fn superseded_map_pub(rows: &[Item]) -> HashMap<String, String> {
+    superseded_map(rows)
+}
+
+/// Intent classification (Python rules.intent_of parity, zero-LLM).
+pub fn intent_of(q: &str) -> &'static str {
+    let t = q;
+    if ["不是", "没有", "禁止", "否定", "never", "not "].iter().any(|w| t.contains(w)) { return "negation"; }
+    if ["之前", "之后", "历史", "当时", "as of", "before", "after"].iter().any(|w| t.contains(w)) { return "temporal"; }
+    if ["为什么", "如何", "关系", "步骤", "链路", "why", "how", "relate"].iter().any(|w| t.to_lowercase().contains(w)) { return "multi_hop"; }
+    if ["哪个", "是谁", "哪里", "实体", "entity"].iter().any(|w| t.contains(w)) { return "entity_lookup"; }
+    "single_hop"
+}
+
+/// Intent -> plan (Python rules.plan_of parity).
+pub fn intent_plan(q: &str) -> Value {
+    let intent = intent_of(q);
+    let (levels, expand, k, budget): (&[&str], i64, i64, i64) = match intent {
+        "multi_hop" => (&["item", "chunk"], 1, 12, 1600),
+        "temporal" => (&["item", "chunk"], 0, 10, 1200),
+        "negation" => (&["item"], 0, 8, 800),
+        "entity_lookup" => (&["item"], 0, 6, 600),
+        _ => (&["item", "chunk"], 0, 8, 1000),
+    };
+    json!({"intent": intent, "levels": levels, "expand": expand, "k": k, "token_budget": budget})
+}
+
+/// Retention (Python rules.retention / retention_for parity).
+pub fn retention_for(kind: &str, importance: f64, decay_rate: f64, age_seconds: f64, profile: &str, access_count: i64) -> f64 {
+    if profile == "weibull" {
+        return retention_weibull(importance, decay_rate, age_seconds, kind, access_count);
+    }
+    let hours = (age_seconds / 3600.0).max(0.0);
+    importance * (-decay_rate * hours).exp()
+}
+
+pub fn retention_weibull(importance: f64, decay_rate: f64, age_seconds: f64, kind: &str, access_count: i64) -> f64 {
+    let beta = match kind {
+        "episodic" => 1.2, "reflective" => 0.9, _ => 0.8,
+    };
+    let hours = (age_seconds / 3600.0).max(0.0);
+    if hours <= 0.0 || decay_rate <= 0.0 { return importance; }
+    let hl = (2.0f64.ln()) / decay_rate;
+    let eta = hl / ((2.0f64.ln()).powf(1.0 / beta));
+    let s_val = (-((hours / eta).powf(beta))).exp();
+    let freq = if access_count > 0 { access_count as f64 / (1.0 + access_count as f64) } else { 0.0 };
+    importance * s_val * (1.0 + 0.15 * freq)
+}
+
+pub fn should_archive_ret(tier: &str, kind: &str, ret: f64, age_days: Option<f64>, purge_after_days: f64) -> bool {
+    if kind == "metric" { return false; }
+    if let Some(age) = age_days { if age < purge_after_days { return false; } }
+    if kind == "episodic" { return ret < 0.10; }
+    if tier == "long" { return ret < 0.02; }
+    ret < 0.10
+}
+
+pub fn numbers_of(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let mut j = i;
+            while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '.') { j += 1; }
+            out.push(chars[i..j].iter().collect());
+            i = j;
+        } else { i += 1; }
+    }
     out
 }
 

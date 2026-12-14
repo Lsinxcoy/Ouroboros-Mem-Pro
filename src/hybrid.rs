@@ -1,0 +1,496 @@
+//! Hybrid / expanded / schema-channel queries (Python api.py hybrid family).
+
+use crate::retrieval::rrf_fuse;
+use crate::{Hit, MemoryCore, QueryOpts};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+
+fn r6(x: f64) -> f64 { (x * 1000000.0).round() / 1000000.0 }
+
+fn sort_score_id(hits: &mut [Hit]) {
+    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.item.id.cmp(&b.item.id)));
+}
+
+fn hits_from_value(v: &Value) -> Vec<Hit> {
+    match v {
+        Value::Array(a) => a.iter().filter_map(|h| serde_json::from_value::<Hit>(h.clone()).ok()).collect(),
+        Value::Object(_) => v.get("hits").and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|h| serde_json::from_value::<Hit>(h.clone()).ok()).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn query_with(core: &MemoryCore, q: &str, k: usize, o: &QueryOpts) -> Vec<Hit> {
+    match core.query_full(q, k, o) {
+        Ok(v) => hits_from_value(&v),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn fresh_quota(mut hits: Vec<Hit>, k: usize, quota: i64) -> Vec<Hit> {
+    if quota <= 0 || k == 0 || hits.len() <= k { return hits.into_iter().take(k).collect(); }
+    let quota = (quota as usize).min(k);
+    let mut head: Vec<Hit> = hits.iter().take(k).cloned().collect();
+    let mut newest = hits.clone();
+    newest.sort_by(|a, b| b.item.created_at.partial_cmp(&a.item.created_at)
+        .unwrap_or(std::cmp::Ordering::Equal).then(b.item.id.cmp(&a.item.id)));
+    let newest = newest.into_iter().take(quota).collect::<Vec<_>>();
+    let must: HashSet<String> = newest.iter().map(|h| h.item.id.clone()).collect();
+    for cand in &newest {
+        if head.iter().any(|h| h.item.id == cand.item.id) { continue; }
+        for idx in (0..head.len()).rev() {
+            if !must.contains(&head[idx].item.id) {
+                head[idx] = cand.clone();
+                break;
+            }
+        }
+    }
+    for h in head.iter_mut() {
+        if must.contains(&h.item.id) {
+            h.breakdown.insert("fresh_quota".into(), json!(true));
+        }
+    }
+    hits.truncate(0);
+    head
+}
+
+fn record_event_wrap(core: &MemoryCore, q: &str, k: usize, hits: &[Hit], mode: &str, route_stats: Option<Value>) {
+    if !core.slot_bool_pub("recall_events", true) { return; }
+    let now = crate::now_seconds();
+    let rid = crate::new_public_id("Q", now);
+    let _ = core.ledger_record(&crate::LedgerRecord {
+        recall_id: rid, ts: now, query: q.to_string(), mode: mode.to_string(),
+        scope: None, k: k as i64,
+        selected_ids: hits.iter().map(|h| h.item.id.clone()).collect(),
+        scores: hits.iter().map(|h| r6(h.score)).collect(),
+        used_ids: None, zero_result: hits.is_empty(),
+        budget_used: None, dropped: 0, route_stats,
+        parent_id: None, policy_id: Some(core.policy_snapshot(mode)),
+    });
+}
+
+impl MemoryCore {
+    pub fn query_hybrid_surf(&self, q: &str, k: usize, opts: &QueryOpts, return_meta: bool, fresh_quota_in: Option<i64>, route_weights: Option<&Value>) -> Value {
+        let mut args = opts.clone();
+        args.track = Some(false);
+        args.review_budget = 0;
+        args.record_event = Some(false);
+        let n = k.max(32);
+        let mut o1 = args.clone(); o1.relevance_mode = Some("bigram".into());
+        let mut o2 = args.clone(); o2.relevance_mode = Some("bm25".into());
+        let lexical = query_with(self, q, n, &o1);
+        let bm25 = query_with(self, q, n, &o2);
+        let toks: Vec<String> = q.to_lowercase().split_whitespace().map(|s| s.to_string()).collect();
+        let now = crate::now_seconds();
+        let mut rows: Vec<crate::Item> = self.store.with_conn(|c| {
+            crate::store::all_items_filtered(c, true, false, None, true, None)
+                .map_err(|e| crate::OuroError::InvalidPayload(e))
+        }).unwrap_or_default();
+        let chunks = self.store.with_conn(|c| Ok(crate::store::all_chunks(c, Some(now), false, None))).unwrap_or_default();
+        rows.extend(chunks);
+        let mut scored: Vec<(i64, String)> = Vec::new();
+        for r in &rows {
+            let blob = r.structured.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()).unwrap_or_default().to_lowercase();
+            let slot = r.slot.clone().unwrap_or_default().to_lowercase();
+            let hit = toks.iter().filter(|t| blob.contains(t.as_str()) || slot.contains(t.as_str())).count() as i64;
+            if hit > 0 { scored.push((hit, r.id.clone())); }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let structured_ids: Vec<String> = scored.into_iter().map(|(_, id)| id).collect();
+        let channels = ["bigram", "bm25", "structured"];
+        let rankings = vec![
+            lexical.iter().map(|h| h.item.id.clone()).collect::<Vec<_>>(),
+            bm25.iter().map(|h| h.item.id.clone()).collect::<Vec<_>>(),
+            structured_ids.clone(),
+        ];
+        let weights: Option<Vec<f64>> = match route_weights {
+            Some(Value::Object(m)) => Some(channels.iter().map(|c| m.get(*c).and_then(|v| v.as_f64()).unwrap_or(1.0)).collect()),
+            Some(Value::Array(a)) => Some(a.iter().map(|x| x.as_f64().unwrap_or(1.0)).collect()),
+            _ => {
+                match self.config.map.get("hybrid_route_weights") {
+                    Some(Value::Object(m)) => Some(channels.iter().map(|c| m.get(*c).and_then(|v| v.as_f64()).unwrap_or(1.0)).collect()),
+                    Some(Value::Array(a)) => Some(a.iter().map(|x| x.as_f64().unwrap_or(1.0)).collect()),
+                    _ => None,
+                }
+            }
+        };
+        let fused = rrf_fuse(&rankings, 60.0, weights.as_deref());
+        let mut by_id: HashMap<String, Hit> = HashMap::new();
+        for hits in [&lexical, &bm25] {
+            for h in hits { by_id.entry(h.item.id.clone()).or_insert_with(|| h.clone()); }
+        }
+        for iid in &structured_ids {
+            if by_id.contains_key(iid) { continue; }
+            if let Some(it) = self.get_item(iid).ok().flatten() {
+                let mut breakdown = serde_json::Map::new();
+                breakdown.insert("relevance".into(), json!(0.0));
+                breakdown.insert("recency".into(), json!(0.0));
+                breakdown.insert("importance".into(), json!(0.0));
+                breakdown.insert("structure".into(), json!(0.0));
+                breakdown.insert("utility".into(), json!(0.5));
+                breakdown.insert("indirect".into(), json!(false));
+                match crate::violation_of(&it, now) {
+                    Some(v) => { breakdown.insert("violation".into(), json!(v)); }
+                    None => { breakdown.insert("violation".into(), Value::Null); }
+                }
+                by_id.insert(iid.clone(), Hit { item: it, score: 0.0, breakdown });
+            }
+        }
+        let mut out: Vec<Hit> = Vec::new();
+        for (iid, score) in &fused {
+            if let Some(h) = by_id.get(iid) {
+                let mut hh = h.clone();
+                hh.score = r6(*score);
+                hh.breakdown.insert("fusion".into(), json!("rrf"));
+                hh.breakdown.insert("channels".into(), json!(channels));
+                out.push(hh);
+            }
+        }
+        sort_score_id(&mut out);
+        let fq = fresh_quota_in.unwrap_or_else(|| self.slot_i64_pub("hybrid_fresh_quota", 0));
+        out = fresh_quota(out, k, fq);
+        let selected: HashSet<String> = out.iter().take(k).map(|h| h.item.id.clone()).collect();
+        let meta = self.record_routes_pub(&channels, &rankings, &selected);
+        record_event_wrap(self, q, k, &out[..out.len().min(k)], "hybrid", Some(meta.clone()));
+        if return_meta {
+            json!({"hits": out[..out.len().min(k)].iter().map(|h| serde_json::to_value(h).unwrap()).collect::<Vec<_>>(),
+                   "route_meta": meta})
+        } else {
+            Value::Array(out.into_iter().take(k).map(|h| serde_json::to_value(&h).unwrap()).collect())
+        }
+    }
+
+    pub fn corpus_fingerprint_pub(&self, now: f64) -> String {
+        self.store.with_conn(|c| {
+            let row = c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(length(content)),0), COALESCE(MAX(created_at),0), COALESCE(MAX(version),0), COALESCE(SUM(length(hash)),0) FROM items WHERE kind != 'metric' AND tier != 'archived' AND valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)",
+                rusqlite::params![now, now],
+                |r| Ok(format!("{}|{}|{}|{}|{}", r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
+            ).unwrap_or_default();
+            let crow = c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(length(summary)),0), COALESCE(MAX(start_ts),0), COALESCE(MAX(end_ts),0) FROM chunks WHERE (valid_from IS NULL OR valid_from <= ?1) AND (valid_to IS NULL OR valid_to > ?1)",
+                rusqlite::params![now, now],
+                |r| Ok(format!("{}|{}|{}|{}", r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?)),
+            ).unwrap_or_default();
+            Ok(format!("{}|{}|{}", now as i64, row, crow))
+        }).unwrap_or_default()
+    }
+
+    pub fn query_expanded_surf(&self, q: &str, k: usize, opts: &QueryOpts, expansion_limit: usize, max_df_ratio: f64, gate: Option<&Value>) -> Vec<Hit> {
+        let mut args = opts.clone();
+        args.track = Some(false);
+        args.record_event = Some(false);
+        let base = query_with(self, q, k.max(32), &args);
+        if base.is_empty() {
+            record_event_wrap(self, q, k, &[], "expanded", None);
+            return Vec::new();
+        }
+        // expansion gate
+        let gate_cfg = gate.cloned().unwrap_or_else(|| json!(self.config.map.get("expansion_gate").cloned().unwrap_or(json!({}))));
+        let gate_enabled = gate_cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut gate_features: Option<Value> = None;
+        let mut gate_skip = false;
+        if gate_enabled {
+            let scores: Vec<f64> = base.iter().map(|h| h.score).collect();
+            let feats = crate::expansion::lexical_features(&scores);
+            gate_features = Some(feats.clone());
+            let top1 = feats.get("top1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let gap = feats.get("top1_gap_ratio").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let top1_min = gate_cfg.get("top1_min").and_then(|v| v.as_f64()).unwrap_or(0.9);
+            let gap_min = gate_cfg.get("gap_min").and_then(|v| v.as_f64()).unwrap_or(0.3);
+            gate_skip = top1 >= top1_min && gap >= gap_min;
+            let _ = self.record_effect_surf("expansion.gate", None, None, "query",
+                Some(if gate_skip { "skipped" } else { "expanded" }), None,
+                Some(&json!({"features": feats})));
+        }
+        if gate_skip {
+            let mut out: Vec<Hit> = Vec::new();
+            let protected_n = 5.min(k).min(base.len());
+            for (i, h) in base.iter().enumerate() {
+                let mut hh = h.clone();
+                hh.breakdown.insert("gate".into(), json!({"expanded": false, "features": gate_features.clone().unwrap_or(Value::Null)}));
+                if i < protected_n { hh.breakdown.insert("protected".into(), json!(true)); }
+                out.push(hh);
+            }
+            out.truncate(k);
+            record_event_wrap(self, q, k, &out, "expanded", None);
+            return out;
+        }
+        let now = crate::now_seconds();
+        let rows = self.store.with_conn(|c| {
+            crate::store::all_items_filtered(c, false, true, Some(now), false, None)
+                .map_err(|e| crate::OuroError::InvalidPayload(e))
+        }).unwrap_or_default();
+        let chunks = self.store.with_conn(|c| Ok(crate::store::all_chunks(c, Some(now), false, None))).unwrap_or_default();
+        let docs: Vec<String> = rows.iter().chain(chunks.iter()).map(|r| r.content.clone()).collect();
+        let stats = crate::bm25::CorpusStats::new(&docs);
+        let seed_hits = &base[..base.len().min(2)];
+        let seeds: Vec<String> = seed_hits.iter().map(|h| h.item.content.clone()).collect();
+        let seed_scores: Vec<f64> = seed_hits.iter().map(|h| h.score).collect();
+        let terms = crate::expansion::expand_terms(q, &seeds, Some(&stats), expansion_limit, max_df_ratio, Some(&seed_scores));
+        let mut seen: HashSet<String> = base.iter().map(|h| h.item.id.clone()).collect();
+        let mut per_term: Vec<Vec<Hit>> = Vec::new();
+        for term in &terms {
+            per_term.push(query_with(self, term, k.max(32), &args));
+        }
+        let mut extra: Vec<Hit> = Vec::new();
+        let depth = per_term.iter().map(|l| l.len()).max().unwrap_or(0);
+        for rank in 0..depth {
+            for (ti, lst) in per_term.iter().enumerate() {
+                if rank >= lst.len() { continue; }
+                let h = &lst[rank];
+                if seen.contains(&h.item.id) { continue; }
+                seen.insert(h.item.id.clone());
+                let mut hh = h.clone();
+                hh.breakdown.insert("expansion".into(), json!(true));
+                hh.breakdown.insert("expansion_term".into(), json!(terms[ti]));
+                extra.push(hh);
+            }
+        }
+        let protected_n = 5.min(k).min(base.len());
+        let mut out_base: Vec<Hit> = Vec::new();
+        for (i, h) in base.iter().enumerate() {
+            let mut hh = h.clone();
+            if i < protected_n { hh.breakdown.insert("protected".into(), json!(true)); }
+            out_base.push(hh);
+        }
+        let mut merged = out_base;
+        merged.extend(extra);
+        // R5 rerank same-pool (slot expansion_rerank default True in Python W2)
+        let rerank = self.slot_bool_pub("expansion_rerank", true);
+        if rerank && merged.len() > protected_n {
+            let head: Vec<Hit> = merged.iter().filter(|h| h.breakdown.get("protected").and_then(|v| v.as_bool()).unwrap_or(false)).cloned().collect();
+            let mut rest: Vec<Hit> = merged.iter().filter(|h| !h.breakdown.get("protected").and_then(|v| v.as_bool()).unwrap_or(false)).cloned().collect();
+            sort_score_id(&mut rest);
+            let mut pooled = head.clone();
+            pooled.extend(rest);
+            if pooled.len() >= 3 {
+                pooled = crate::diversity::dpp_order(pooled, 10, crate::diversity::RIDGE);
+            }
+            let pinned: Vec<Hit> = pooled.iter().filter(|h| h.breakdown.get("protected").and_then(|v| v.as_bool()).unwrap_or(false)).cloned().collect();
+            let tail: Vec<Hit> = pooled.into_iter().filter(|h| !h.breakdown.get("protected").and_then(|v| v.as_bool()).unwrap_or(false)).collect();
+            let mut m2 = pinned;
+            m2.extend(tail);
+            merged = m2;
+        }
+        merged.truncate(k);
+        record_event_wrap(self, q, k, &merged, "expanded", None);
+        merged
+    }
+
+    pub fn query_hybrid_v2_surf(&self, q: &str, k: usize, opts: &QueryOpts, weights: Option<&Value>, use_schema: Option<bool>, rerank_flag: bool, record_event: bool) -> Value {
+        let has_emb = self.intel.embedder.lock().map(|g| g.is_some()).unwrap_or(false);
+        let intel_on = self.slot_bool_pub("intelligence_enabled", false) || has_emb;
+        if !intel_on || !has_emb {
+            let mut o = opts.clone();
+            o.return_meta = true;
+            return self.query_full(q, k, &o).unwrap_or(Value::Array(vec![]));
+        }
+        // channels: lexical (levels item+chunk), vector, structured, graph, schema
+        let schema_on = use_schema.unwrap_or_else(|| self.slot_bool_pub("schema_retrieval_enabled", false));
+        let mut w = HashMap::from([("lexical", 0.40), ("vector", 0.40), ("structured", 0.10), ("graph", 0.10)]);
+        if let Some(Value::Object(m)) = weights {
+            for (key, v) in m { if let Some(f) = v.as_f64() { w.insert(Box::leak(key.clone().into_boxed_str()) as &str, f); } }
+        }
+        let now = crate::now_seconds();
+        let mut rankings: Vec<Vec<String>> = Vec::new();
+        let mut channel_names: Vec<String> = Vec::new();
+        let mut by_id: HashMap<String, Hit> = HashMap::new();
+        let add_channel = |name: &str, hits: Vec<Hit>, rankings: &mut Vec<Vec<String>>, names: &mut Vec<String>, by_id: &mut HashMap<String, Hit>| {
+            rankings.push(hits.iter().map(|h| h.item.id.clone()).collect());
+            names.push(name.to_string());
+            for h in hits { by_id.entry(h.item.id.clone()).or_insert(h); }
+        };
+        let mut lo = opts.clone();
+        lo.record_event = Some(false);
+        lo.track = Some(false);
+        if schema_on {
+            let mut f = lo.filters.clone().unwrap_or_default();
+            f.entry("schema_unit".to_string()).or_insert_with(|| json!(0));
+            lo.filters = Some(f);
+        }
+        let lexical = query_with(self, q, k.max(32), &lo);
+        add_channel("lexical", lexical, &mut rankings, &mut channel_names, &mut by_id);
+        // vector channel (fail-open)
+        let qvec = {
+            let g = self.intel.embedder.lock().unwrap();
+            g.as_ref().map(|e| e.embed(&[q.to_string()]).into_iter().next().unwrap_or_default()).unwrap_or_default()
+        };
+        if !qvec.is_empty() {
+            let model_id = {
+                let g = self.intel.embedder.lock().unwrap();
+                g.as_ref().unwrap().spec().model_id.clone()
+            };
+            let vh = self.store.with_conn(|c| {
+                Ok(crate::intelligence::vector_index::search(c, &qvec, k.max(32), &model_id, None))
+            }).unwrap_or_default();
+            let mut vhits: Vec<Hit> = Vec::new();
+            for v in vh {
+                if let Some(it) = self.get_item(&v.item_id).ok().flatten() {
+                    let mut h = crate::make_hit(&it, now, 0.0, None);
+                    h.score = r6(v.score);
+                    h.breakdown.insert("vector".into(), json!(true));
+                    vhits.push(h);
+                }
+            }
+            add_channel("vector", vhits, &mut rankings, &mut channel_names, &mut by_id);
+        }
+        // structured channel: exact token hits on structured JSON
+        {
+            let toks: Vec<String> = q.to_lowercase().split_whitespace().map(|s| s.to_string()).collect();
+            let rows = self.store.with_conn(|c| {
+                crate::store::all_items_filtered(c, true, false, None, true, None)
+                    .map_err(|e| crate::OuroError::InvalidPayload(e))
+            }).unwrap_or_default();
+            let mut scored: Vec<(i64, String)> = Vec::new();
+            for r in &rows {
+                let blob = r.structured.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()).unwrap_or_default().to_lowercase();
+                let hit = toks.iter().filter(|t| blob.contains(t.as_str())).count() as i64;
+                if hit > 0 { scored.push((hit, r.id.clone())); }
+            }
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let ids: Vec<String> = scored.into_iter().map(|(_, id)| id).collect();
+            rankings.push(ids.clone()); channel_names.push("structured".into());
+            for iid in ids {
+                if !by_id.contains_key(&iid) {
+                    if let Some(it) = self.get_item(&iid).ok().flatten() {
+                        by_id.insert(iid.clone(), crate::make_hit(&it, now, 0.0, None));
+                    }
+                }
+            }
+        }
+        // graph channel: refs neighbors of lexical seeds (fail-open, empty ok)
+        {
+            let seed_ids: Vec<String> = by_id.keys().take(5).cloned().collect();
+            let mut gids: Vec<String> = Vec::new();
+            let mut seen_g: HashSet<String> = HashSet::new();
+            for sid in &seed_ids {
+                for (_f, t, _rel, _w) in self.refs_of(sid).unwrap_or_default() {
+                    if seen_g.insert(t.clone()) && !by_id.contains_key(&t) { gids.push(t); }
+                }
+            }
+            rankings.push(gids.clone()); channel_names.push("graph".into());
+            for iid in gids {
+                if let Some(it) = self.get_item(&iid).ok().flatten() {
+                    by_id.entry(iid.clone()).or_insert_with(|| crate::make_hit(&it, now, 0.0, None));
+                }
+            }
+        }
+        if schema_on {
+            let sh = self.schema_channel(q, k, opts.as_of, opts.scope.as_deref(), opts.safe);
+            rankings.push(sh.iter().map(|h| h.item.id.clone()).collect());
+            channel_names.push("schema".into());
+            for h in sh { by_id.entry(h.item.id.clone()).or_insert(h); }
+        }
+        let ws: Vec<f64> = channel_names.iter().map(|c| *w.get(c.as_str()).unwrap_or(&0.1)).collect();
+        let fused = rrf_fuse(&rankings, 60.0, Some(&ws));
+        let mut out: Vec<Hit> = Vec::new();
+        for (iid, score) in &fused {
+            if let Some(h) = by_id.get(iid) {
+                let mut hh = h.clone();
+                hh.score = r6(*score);
+                hh.breakdown.insert("fusion".into(), json!("rrf"));
+                hh.breakdown.insert("channels".into(), json!(channel_names));
+                out.push(hh);
+            }
+        }
+        sort_score_id(&mut out);
+        if rerank_flag && out.len() >= 3 {
+            out = crate::diversity::dpp_order(out, 32, crate::diversity::RIDGE);
+        }
+        out.truncate(k);
+        if record_event {
+            record_event_wrap(self, q, k, &out, "hybrid_v2", None);
+        }
+        let _ = schema_on;
+        Value::Array(out.iter().map(|h| serde_json::to_value(h).unwrap()).collect())
+    }
+
+    pub fn schema_channel(&self, q: &str, k: usize, as_of: Option<f64>, scope: Option<&str>, safe: bool) -> Vec<Hit> {
+        let flag = self.slot_bool_pub("schema_retrieval_enabled", false);
+        if !flag { return Vec::new(); }
+        let now = as_of.unwrap_or_else(crate::now_seconds);
+        let units = self.store.with_conn(|c| {
+            Ok(crate::store::schema_unit_items(c, scope, Some(now), false, safe))
+        }).unwrap_or_default();
+        if units.is_empty() { return Vec::new(); }
+        let mut prepared: Vec<crate::Item> = Vec::new();
+        let mut originals: HashMap<String, crate::Item> = HashMap::new();
+        for it in units {
+            let st = crate::intelligence::schema_units::st_obj(&it);
+            let schema = st.get("schema").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+            let jv = |key: &str| -> String {
+                schema.get(key).and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
+                    .unwrap_or_default()
+            };
+            let blob = format!("{} {} {}", it.content, jv("keywords"), jv("tags")).trim().to_string();
+            if blob.is_empty() { continue; }
+            let mut clone = it.clone();
+            clone.content = blob;
+            clone.content_bg = Some(crate::encode_bigrams(&clone.content));
+            originals.insert(it.id.clone(), it);
+            prepared.push(clone);
+        }
+        if prepared.is_empty() { return Vec::new(); }
+        let mut hits = crate::score_items(q, &prepared, now);
+        // restore originals, keep prepared score
+        for h in hits.iter_mut() {
+            if let Some(orig) = originals.get(&h.item.id) { h.item = orig.clone(); }
+        }
+        let scan_max = self.slot_i64_pub("schema_scan_max", 8).max(0) as usize;
+        if scan_max > 0 { hits.truncate(scan_max.max(k.min(hits.len()))); }
+        let seed_n = (k.max(8)).min(self.slot_i64_pub("schema_expand_seeds", 4).max(0) as usize).max(1);
+        let seed_ids: Vec<String> = hits.iter().take(seed_n).map(|h| h.item.id.clone()).collect();
+        let mut out: Vec<Hit> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for h in hits {
+            if !seen.insert(h.item.id.clone()) { continue; }
+            let mut hh = h.clone();
+            hh.breakdown.insert("schema".into(), json!(h.score));
+            hh.breakdown.insert("via_schema_link".into(), json!(false));
+            hh.breakdown.insert("fusion".into(), json!("rrf"));
+            out.push(hh);
+        }
+        let max_links = self.slot_i64_pub("schema_expand_max", 8).max(0) as usize;
+        let min_conf = self.slot_f64_pub("schema_link_min_confidence", 0.6);
+        for seed_id in &seed_ids {
+            let links = self.store.with_conn(|c| {
+                Ok(crate::store::schema_links_of(c, seed_id, Some(now), "both", false))
+            }).unwrap_or_default();
+            for link in links {
+                let conf = link.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                if conf < min_conf { continue; }
+                let other_id = if link.get("from_item_id").and_then(|v| v.as_str()) == Some(seed_id.as_str()) {
+                    link.get("to_item_id").and_then(|v| v.as_str()).unwrap_or("").to_string()
+                } else {
+                    link.get("from_item_id").and_then(|v| v.as_str()).unwrap_or("").to_string()
+                };
+                if other_id.is_empty() { continue; }
+                if seen.contains(&other_id) {
+                    if let Some(ex) = out.iter_mut().find(|h| h.item.id == other_id) {
+                        ex.breakdown.insert("via_schema_link".into(), json!(true));
+                        ex.breakdown.insert("link_from".into(), json!(seed_id));
+                    }
+                    continue;
+                }
+                let Some(item) = self.get_item(&other_id).ok().flatten() else { continue };
+                if item.tier == "archived" { continue; }
+                if let Some(vt) = item.valid_to { if vt <= now { continue; } }
+                if let Some(sc) = scope { if item.scope != sc { continue; } }
+                if safe && item.tainted != 0 { continue; }
+                seen.insert(other_id.clone());
+                let mut hh = crate::make_hit(&item, now, 0.0, None);
+                hh.score = r6(conf);
+                hh.breakdown.insert("schema".into(), json!(conf));
+                hh.breakdown.insert("via_schema_link".into(), json!(true));
+                hh.breakdown.insert("link_from".into(), json!(seed_id));
+                hh.breakdown.insert("fusion".into(), json!("rrf"));
+                out.push(hh);
+                if out.len() >= k.max(8) + max_links { return out; }
+            }
+        }
+        out
+    }
+}

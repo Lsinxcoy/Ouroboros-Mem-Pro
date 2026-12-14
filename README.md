@@ -1,47 +1,44 @@
-# Ouroboros Mem — Rust port
+# Ouroboros Mem (Rust)
 
-Rust 并行实现，目标是与 Python 版（`E:/Ouroboros Mem`）**同一 SQLite schema 互通**：
-Python 写的库 Rust 能读，Rust 写的库 Python 能查（已实测双向 + 生产库副本只读打开）。
+Rust 全量移植版，与 Python 版 (`E:/Ouroboros Mem`) **同一 SQLite schema 双向互通**：
+Python 写的库可由 Rust 打开读写，Rust 写的库可由 Python 读取检索（已双向探针实测）。
 
-## 当前状态（第一切片）
+## 状态
 
-已实现并由 `tests/test_core.rs`（9 测）+ 单元测试（2 测）验证：
+- 全量移植完成（第一切片 `8aae1c9` 之上的增量）：核心 schema/迁移、write/query 全参面、
+  utility 账本、procedures + FGSE 验证门、maintenance/forget/consolidate、belief/identity、
+  jobs、introspection、hybrid/expanded/schema 通道、recall 16 策略、reflection 四探针 +
+  plan/execute、蒸馏、intelligence（contracts/entities/extractor/ingest/pages/schema/vector）、
+  provider 生命周期适配、REST 分发、MCP 工具分发、eval 基准、OpenAI 兼容适配器（宿主 trait）。
+- 测试：`cargo test` 共 31 通过（`test_core` 9 + `test_full` 11 + 单元 11）。
+- 行数：`src/` 合计约 14,000 行（含 recall/intelligence 子包）。
 
-- SQLite schema（items/refs/item_versions/tombstones/audit/recall_events，含 TREE 列 parent_id/policy_id）+ 幂等加列迁移（老库打开不报错、旧行新列为 NULL）
-- `MemoryCore::write`：kind/split 校验、自动分边、trust 闸门（confidence/tier）、
-  authority 合并只升不降、taint 传播（外部指令文本）、同 hash 去重合并、
-  同 slot 冲突/取代、importance 规则分、taxonomy 解析、版本账本 + 审计行
-- `MemoryCore::query`：bigram 相关度评分（与 Python `score_items` 同口径：
-  relevance/recency/importance/structure + 候选集内 min-max 归一化 + violation 优先排序）、
-  safe 隔离、track 时 touch、recall_events 写台账、query/consume 审计
-- 召回台账：`ledger_record` / `ledger_attribute`（幂等、越界拒绝）/ `ledger_mark_effect` / `ledger_stats`
-- 离线回放：`replay_sweep`（slot `replay_sweep_enabled` 默认关；双信号 reward/used_ratio 并列、thin<20 不参与最优、unparsed 披露）
-- 并发：单连接 `Mutex` 串行化写路径。
+## 并发模型
 
-## 未实现（后续切片）
+单连接 `Mutex` 串行化读写（与 Python 默认 `store_thread_local` 语义等价的保守模型）。
+查询路径内部回调（如 FTS 命中水合）在锁外进行，避免非重入死锁。
 
-embedding/BM25/扩展检索、working-state、reflection loop、轨迹蒸馏、维护 jobs、
-provenance/effects 账本完整面、REST/MCP、Hermes provider、PyO3 绑定。
-`normalize` 为近似实现（无真 NFKC），极少数兼容字符的 hash 可能与 Python 不同。
+## 已知边界（与 Python 差异，如实记录）
 
-## 构建与测试（Windows）
+- `normalize` 为近似实现（无真 NFKC），中文/全半角边界存在差异。
+- Vector index 为精确暴力扫描（Python IVF 近似分支未移植；搜索结果等价、延迟不同）。
+- `query_hybrid_v2` 的 embed 并发与 lexical 并发在 Rust 串行执行（结果等价）。
+- OpenAI 适配器默认 http 传输走 `TcpStream`；https 需宿主注入 Transport hook。
+- REST 为框架无关分发器（`handle_rest`），未内置 HTTP server；宿主自行监听并转发。
+- utility 侧车文件 `<db>.utility.json` 与 Python 同名同格式。
 
-需要 Rust MSVC 工具链 + Visual Studio 2022 C++ Build Tools：
+## 兼容探针
 
-```bat
-cargo test
-cargo run --example compat_check -- <db-path>
+```bash
+python tests/python_compat.py compat_py.db
+cargo run --example compat_check -- compat_py.db
+cargo run --example write_probe -- compat_rust.db
 ```
 
-本机已验证：`cargo test` 11/11 通过；Python→Rust 与 Rust→Python 双向互读通过；
-生产库副本（534 items）只读打开 + 查询命中。
+## 构建
 
-## 与 Python 版的对应关系
+需要 MSVC 链接器（VS 2022 Build Tools 的 VCTools 工作负载）；`rustc/cargo 1.96`，MSVC target。
 
-| Python (`E:/Ouroboros Mem`) | Rust (`E:/Ouroboros Mem pro`) |
-|---|---|
-| `schema.py` DDL | `src/lib.rs` `schema::DDL`（子集、同结构） |
-| `store.py` + `_ensure_columns` | `Store::open` 加列迁移 |
-| `api.py MemoryCore.write/query` | `MemoryCore::write/query_with_meta` |
-| `measure.py RecallLedger` | `ledger_*` |
-| `replay.py policy_sweep` | `replay_sweep` |
+```bash
+cargo test
+```
