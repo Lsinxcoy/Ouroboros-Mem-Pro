@@ -50,6 +50,7 @@ pub mod procedure_executor;
 pub mod expansion;
 pub mod reflection_loop;
 pub mod recall;
+pub mod pybridge;
 pub mod provider;
 pub mod rest;
 pub mod mcp;

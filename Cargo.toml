@@ -9,6 +9,11 @@ license = "MIT"
 name = "ouroboros_mem"
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "ouroboros_mem_pybridge"
+path = "src/bin/pybridge.rs"
+required-features = ["python"]
+
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -17,6 +22,10 @@ sha2 = "0.10"
 hex = "0.4"
 thiserror = "1"
 regex = "1"
+pyo3 = { version = "0.23", features = ["extension-module"], optional = true }
+
+[features]
+python = ["dep:pyo3"]
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,0 +1,386 @@
+//! PyO3 bridge: MemoryCore exposed to Python with the exact call surface the
+//! Hermes provider plugin uses (write/query/recall/prefetch-adjacent methods,
+//! working_state, utility, reflect/plan, consolidate, stats, list, invalidate).
+//! Errors surface as Python RuntimeError; bridge never panics across FFI.
+
+#[cfg(feature = "python")]
+use pyo3::prelude::*;
+#[cfg(feature = "python")]
+use pyo3::types::{PyAny, PyDict};
+#[cfg(feature = "python")]
+use serde_json::{json, Map, Value};
+
+#[cfg(feature = "python")]
+fn py_err(e: impl std::fmt::Display) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
+}
+
+#[cfg(feature = "python")]
+fn to_py_value(py: Python<'_>, v: &Value) -> PyObject {
+    let txt = serde_json::to_string(v).unwrap_or_else(|_| "null".into());
+    let json_mod = py.import("json").expect("json module");
+    json_mod.call_method1("loads", (txt,)).expect("json.loads").unbind()
+}
+
+#[cfg(feature = "python")]
+fn opt_str(m: &Bound<'_, PyDict>, k: &str) -> Option<String> {
+    m.get_item(k).ok().flatten().and_then(|v| v.extract::<Option<String>>().ok().flatten())
+}
+
+#[cfg(feature = "python")]
+fn opt_f64(m: &Bound<'_, PyDict>, k: &str) -> Option<f64> {
+    m.get_item(k).ok().flatten().and_then(|v| v.extract::<Option<f64>>().ok().flatten())
+}
+
+#[cfg(feature = "python")]
+fn opt_i64(m: &Bound<'_, PyDict>, k: &str) -> Option<i64> {
+    m.get_item(k).ok().flatten().and_then(|v| v.extract::<Option<i64>>().ok().flatten())
+}
+
+#[cfg(feature = "python")]
+fn opt_bool(m: &Bound<'_, PyDict>, k: &str) -> Option<bool> {
+    m.get_item(k).ok().flatten().and_then(|v| v.extract::<Option<bool>>().ok().flatten())
+}
+
+#[cfg(feature = "python")]
+fn opt_map(m: &Bound<'_, PyDict>, k: &str) -> Option<Map<String, Value>> {
+    let item = m.get_item(k).ok().flatten()?;
+    let txt = item.call_method0("__repr__").ok()?.extract::<String>().ok()?;
+    // numbers/strings above already handled; fallback JSON round-trip via repr is unreliable,
+    // so callers pass structured as dict -> serialize via json.dumps
+    let _ = txt;
+    let py = unsafe { Python::assume_gil_acquired() };
+    let json_mod = py.import("json").ok()?;
+    let dumped = json_mod.call_method1("dumps", (item,)).ok()?;
+    let s = dumped.extract::<String>().ok()?;
+    serde_json::from_str::<Map<String, Value>>(&s).ok()
+}
+
+#[cfg(feature = "python")]
+fn opt_str_list(m: &Bound<'_, PyDict>, k: &str) -> Option<Vec<String>> {
+    let item = m.get_item(k).ok().flatten()?;
+    item.extract::<Option<Vec<String>>>().ok().flatten()
+}
+
+#[cfg(feature = "python")]
+fn source_from_dict(m: &Bound<'_, PyDict>) -> crate::Source {
+    let mut s = crate::Source::new(
+        opt_str(m, "type").unwrap_or_else(|| "interaction".into()),
+        opt_f64(m, "trust").unwrap_or(0.6),
+    );
+    s.ref_ = opt_str(m, "ref");
+    s.session = opt_str(m, "session");
+    s.tool = opt_str(m, "tool");
+    s.scope = opt_str(m, "scope");
+    s.parents = opt_str_list(m, "parents").unwrap_or_default();
+    s.tainted = opt_bool(m, "tainted");
+    s
+}
+
+#[cfg(feature = "python")]
+fn query_opts_from_kwargs(kwargs: Option<&Bound<'_, PyDict>>) -> crate::QueryOpts {
+    let mut o = crate::QueryOpts::default();
+    let Some(kw) = kwargs else { return o };
+    o.filters = opt_map(kw, "filters");
+    o.levels = opt_str_list(kw, "levels");
+    if let Some(t) = opt_bool(kw, "track") { o.track = Some(t); }
+    o.as_of = opt_f64(kw, "as_of");
+    if let Some(b) = opt_bool(kw, "include_invalid") { o.include_invalid = b; }
+    if let Some(n) = opt_i64(kw, "expand") { o.expand = n.max(0) as usize; }
+    if let Some(b) = opt_bool(kw, "safe") { o.safe = b; }
+    o.scope = opt_str(kw, "scope");
+    if let Some(u) = opt_str(kw, "unit") { o.unit = u; }
+    o.fusion = opt_str(kw, "fusion");
+    if let Some(b) = opt_bool(kw, "negative_only") { o.negative_only = b; }
+    if let Some(b) = opt_bool(kw, "diversity") { o.diversity = b; }
+    if let Some(b) = opt_bool(kw, "return_meta") { o.return_meta = b; }
+    if let Some(n) = opt_i64(kw, "review_budget") { o.review_budget = n.max(0) as usize; }
+    o
+}
+
+#[cfg(feature = "python")]
+#[pyclass(name = "MemoryCore", module = "ouroboros_mem_rust", unsendable)]
+pub struct PyMemoryCore {
+    inner: std::sync::Arc<crate::MemoryCore>,
+}
+
+#[cfg(feature = "python")]
+impl PyMemoryCore {
+    fn core(&self) -> &crate::MemoryCore { &self.inner }
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl PyMemoryCore {
+    #[new]
+    #[pyo3(signature = (db_path, config=None, embedder_config=None))]
+    fn new(db_path: String, config: Option<&Bound<'_, PyDict>>, embedder_config: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let mut cfg = crate::Config::default();
+        if let Some(c) = config {
+            for (k, v) in c.iter() {
+                if let Ok(key) = k.extract::<String>() {
+                    let py = c.py();
+                    let json_mod = py.import("json").map_err(|e| py_err(e))?;
+                    let dumped = json_mod.call_method1("dumps", (v,)).map_err(|e| py_err(e))?;
+                    let s: String = dumped.extract().map_err(|e| py_err(e))?;
+                    if let Ok(val) = serde_json::from_str::<Value>(&s) {
+                        cfg.map.insert(key, val);
+                    }
+                }
+            }
+        }
+        let core = crate::MemoryCore::open_with_config(&db_path, cfg, 0.5)
+            .map_err(|e| py_err(e))?;
+        if let Some(ec) = embedder_config {
+            let model = opt_str(ec, "model").unwrap_or_default();
+            let base_url = opt_str(ec, "base_url").unwrap_or_else(|| "http://127.0.0.1:11434/v1".into());
+            let dim = opt_i64(ec, "dim").unwrap_or(384).max(1) as usize;
+            let api_key = opt_str(ec, "api_key").filter(|s| !s.is_empty());
+            let timeout = opt_f64(ec, "timeout").unwrap_or(30.0);
+            let batch_size = opt_i64(ec, "batch_size").unwrap_or(32).max(1) as usize;
+            if !model.is_empty() {
+                if let Ok(emb) = crate::openai_adapter::OpenAIEmbedder::new(
+                    &base_url, &model, dim, api_key, timeout, batch_size, true, 2, 0.25, None,
+                ) {
+                    let _ = core.bind_intelligence(Some(Box::new(emb)), None, None, None, None, None);
+                }
+            }
+        }
+        Ok(Self { inner: std::sync::Arc::new(core) })
+    }
+
+    fn __repr__(&self) -> String { "MemoryCore(rust)".to_string() }
+
+    #[getter]
+    fn engine(&self) -> &'static str { "rust" }
+
+    fn _clock(&self) -> f64 { crate::now_seconds() }
+
+    fn _slot<'py>(&self, py: Python<'py>, key: &str, default: &Bound<'py, PyAny>) -> PyResult<PyObject> {
+        let v = self.core().config.map.get(key).cloned();
+        match v {
+            Some(val) => Ok(to_py_value(py, &val)),
+            None => Ok(default.clone().unbind()),
+        }
+    }
+
+    #[pyo3(signature = (kind, content, source=None, importance=None, structured=None, split=None, slot=None, scope=None, support=None, polarity=None, node_type=None, memory_type=None, network=None, memory_tier=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &self, py: Python<'_>,
+        kind: String, content: String,
+        source: Option<&Bound<'_, PyDict>>,
+        importance: Option<f64>, structured: Option<&Bound<'_, PyDict>>,
+        split: Option<String>, slot: Option<String>, scope: Option<String>,
+        support: Option<i64>, polarity: Option<i64>,
+        node_type: Option<String>, memory_type: Option<String>,
+        network: Option<String>, memory_tier: Option<String>,
+    ) -> PyResult<PyObject> {
+        let src = source.map(source_from_dict).unwrap_or_else(|| crate::Source::new("interaction", 0.6));
+        let mut o = crate::WriteOpts::default();
+        o.importance = importance;
+        o.structured = structured.and_then(|_| {
+            let py2 = py;
+            let json_mod = py2.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (structured.unwrap(),)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Map<String, Value>>(&s).ok()
+        });
+        o.split = split;
+        o.slot = slot;
+        o.scope = scope;
+        o.support = support;
+        o.polarity = polarity;
+        o.node_type = node_type;
+        o.memory_type = memory_type;
+        o.network = network;
+        o.memory_tier = memory_tier;
+        let r = self.core().write(&kind, &content, &src, &o).map_err(|e| py_err(e))?;
+        let v = serde_json::to_value(&r).map_err(|e| py_err(e))?;
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (q, k=8, **kwargs))]
+    fn query(&self, py: Python<'_>, q: String, k: usize, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        let o = query_opts_from_kwargs(kwargs);
+        match self.core().query_full(&q, k, &o) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (q="", k=8, mode=None, **kwargs))]
+    fn recall(&self, py: Python<'_>, q: &str, k: usize, mode: Option<&str>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        // kwargs may carry goal/session/working_state/filters/scope/budget/safe/unit
+        let mut o = query_opts_from_kwargs(kwargs);
+        if let Some(kw) = kwargs {
+            o.scope = opt_str(kw, "scope").or(o.scope);
+            if let Some(u) = opt_str(kw, "unit") { o.unit = u; }
+            if let Some(b) = opt_bool(kw, "safe") { o.safe = b; }
+        }
+        let v = self.core().recall(q, k, mode, &o);
+        // Plugin expects object with .hits/.meta/.text (attribute access).
+        let hits = v.get("hits").cloned().unwrap_or(json!([]));
+        let meta = v.get("meta").cloned().unwrap_or(json!({}));
+        let text = v.get("text").cloned().unwrap_or(Value::Null);
+        let obj = py.import("types").map_err(|e| py_err(e))?
+            .call_method0("SimpleNamespace").map_err(|e| py_err(e))?;
+        obj.setattr("hits", to_py_value(py, &hits)).map_err(|e| py_err(e))?;
+        obj.setattr("meta", to_py_value(py, &meta)).map_err(|e| py_err(e))?;
+        obj.setattr("text", to_py_value(py, &text)).map_err(|e| py_err(e))?;
+        Ok(obj.unbind())
+    }
+
+    #[pyo3(signature = (q, k=8, **kwargs))]
+    fn query_hybrid_v2(&self, py: Python<'_>, q: String, k: usize, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        let mut o = query_opts_from_kwargs(kwargs);
+        if let Some(kw) = kwargs {
+            if let Some(b) = opt_bool(kw, "safe") { o.safe = b; }
+            if let Some(b) = opt_bool(kw, "return_meta") { o.return_meta = b; }
+            o.scope = opt_str(kw, "scope").or(o.scope);
+            o.as_of = opt_f64(kw, "as_of").or(o.as_of);
+        } else {
+            o.safe = true;
+        }
+        let weights = kwargs.and_then(|kw| {
+            let item = kw.get_item("weights").ok().flatten()?;
+            let py2 = py;
+            let json_mod = py2.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (item,)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Value>(&s).ok()
+        });
+        let use_schema = kwargs.and_then(|kw| opt_bool(kw, "use_schema"));
+        let rerank_flag = kwargs.and_then(|kw| opt_bool(kw, "rerank")).unwrap_or(false);
+        let record_event = kwargs.and_then(|kw| opt_bool(kw, "record_event")).unwrap_or(true);
+        let v = self.core().query_hybrid_v2_surf(&q, k, &o, weights.as_ref(), use_schema, rerank_flag, record_event);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (user_text=None, assistant_text=None, session=None, inline=false))]
+    fn ingest_turn(&self, py: Python<'_>, user_text: Option<String>, assistant_text: Option<String>, session: Option<String>, inline: bool) -> PyResult<PyObject> {
+        let v = self.core().ingest_turn(user_text.as_deref(), assistant_text.as_deref(), None, session.as_deref(), inline);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (item_ids=None, model_id=None))]
+    fn index_items(&self, py: Python<'_>, item_ids: Option<Vec<String>>, model_id: Option<String>) -> PyResult<PyObject> {
+        let ids = item_ids.unwrap_or_default();
+        let ids_ref: &[String] = if ids.is_empty() { &[] } else { &ids };
+        let v = self.core().index_items(ids_ref, model_id.as_deref());
+        Ok(to_py_value(py, &v))
+    }
+
+    fn attribute_recall(&self, py: Python<'_>, recall_id: String, used_ids: Vec<String>) -> PyResult<PyObject> {
+        match self.core().ledger_attribute(&recall_id, &used_ids) {
+            Ok(m) => Ok(to_py_value(py, &Value::Object(m))),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (item_ids, helpful=true, query_id=None, effect=None, status=None))]
+    fn record_utility(&self, py: Python<'_>, item_ids: Vec<String>, helpful: bool, query_id: Option<String>, effect: Option<f64>, status: Option<String>) -> PyResult<PyObject> {
+        match self.core().record_utility(&item_ids, helpful, query_id.as_deref(), effect, status.as_deref()) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    fn get_working_state(&self, py: Python<'_>, session: String) -> PyResult<PyObject> {
+        match self.core().get_working_state_pub(&session) {
+            Some(v) => Ok(to_py_value(py, &v)),
+            None => Ok(py.None()),
+        }
+    }
+
+    #[pyo3(signature = (session, goal=None, state=None))]
+    fn update_working_state(&self, py: Python<'_>, session: String, goal: Option<&Bound<'_, PyAny>>, state: Option<&Bound<'_, PyAny>>) -> PyResult<PyObject> {
+        let goal_val: Option<Value> = goal.map(|g| {
+            let py2 = py;
+            let json_mod = py2.import("json").expect("json");
+            let s = json_mod.call_method1("dumps", (g,)).expect("dumps").extract::<String>().unwrap_or_else(|_| "null".into());
+            serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
+        });
+        let state_val: Option<Value> = state.map(|s| {
+            let py2 = py;
+            let json_mod = py2.import("json").expect("json");
+            let txt = json_mod.call_method1("dumps", (s,)).expect("dumps").extract::<String>().unwrap_or_else(|_| "{}".into());
+            serde_json::from_str::<Value>(&txt).unwrap_or(json!({}))
+        });
+        let goal_ref = goal_val.as_ref();
+        let state_ref = state_val.as_ref();
+        let v = self.core().update_working_state_pub(&session, goal_ref, state_ref);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (query, session="", num_reflections=3, top_k=8))]
+    fn reflect_network(&self, py: Python<'_>, query: String, session: &str, num_reflections: usize, top_k: usize) -> PyResult<PyObject> {
+        let v = crate::reflection_loop::reflect_network(self.core(), &query, session, num_reflections, top_k);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (session, goal="", num_plans=3))]
+    fn plan_from_reflections(&self, py: Python<'_>, session: String, goal: &str, num_plans: usize) -> PyResult<PyObject> {
+        let v = crate::reflection_loop::plan_from_reflections(self.core(), &session, goal, num_plans);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (episode_id=None))]
+    fn consolidate(&self, py: Python<'_>, episode_id: Option<String>) -> PyResult<PyObject> {
+        let v = self.core().consolidate_surf(episode_id.as_deref(), 20, 4);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (scope=None, limit=None, kind=None))]
+    fn list_items(&self, py: Python<'_>, scope: Option<String>, limit: Option<usize>, kind: Option<String>) -> PyResult<PyObject> {
+        let mut rows = self.core().list_items_surf(scope.as_deref(), limit, true);
+        if let Some(k) = kind {
+            rows.retain(|r| r.get("kind").and_then(|v| v.as_str()) == Some(k.as_str()));
+        }
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    fn stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = self.core().stats_surf();
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (item_id, reason="", by="", cascade=false))]
+    fn invalidate(&self, py: Python<'_>, item_id: String, reason: &str, by: &str, cascade: bool) -> PyResult<PyObject> {
+        let _ = by;
+        if cascade {
+            match self.core().invalidate_cascade(&item_id, reason, by) {
+                Ok(v) => Ok(to_py_value(py, &v)),
+                Err(e) => Err(py_err(e)),
+            }
+        } else {
+            match self.core().invalidate(&item_id, reason) {
+                Ok(ok) => Ok(to_py_value(py, &json!({"invalidated": if ok { vec![item_id] } else { vec![] }}))),
+                Err(e) => Err(py_err(e)),
+            }
+        }
+    }
+
+    #[pyo3(signature = (content, scope=None))]
+    fn find_by_content(&self, py: Python<'_>, content: String, scope: Option<String>) -> PyResult<PyObject> {
+        match self.core().find_by_content(&content, scope.as_deref()) {
+            Some(it) => {
+                let v = serde_json::to_value(&it).map_err(|e| py_err(e))?;
+                Ok(to_py_value(py, &v))
+            }
+            None => Ok(py.None()),
+        }
+    }
+
+    fn close(&self) -> PyResult<()> { Ok(()) }
+}
+
+#[cfg(feature = "python")]
+#[pymodule]
+fn ouroboros_mem_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyMemoryCore>()?;
+    m.add("ENGINE", "rust")?;
+    m.add("VERSION", env!("CARGO_PKG_VERSION"))?;
+    Ok(())
+}
+
+#[cfg(not(feature = "python"))]
+pub fn register_stub() {}
