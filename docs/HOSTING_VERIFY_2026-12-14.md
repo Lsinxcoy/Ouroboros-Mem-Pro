@@ -22,12 +22,13 @@
 - 同时坐实隔离探针细节：`ENGINE: rust, use_hybrid: True, embedder: None`——即 embedder 构建失败（`No module named 'integrations'`）时走 lexical 路径，`_should_hybrid` 对两句测试问句均为 False（采样率 0.1 + 无 embedder）。这与生产日志中无 `prefetch timed out / refused` 一致：lexical 路径能正常返回 5 hits。
 - 20:32–21:01 时段生产侧无 prefetch/sync 落盘的原因是本会话每条消息均为 trivial（「继续」）或整轮未收束（21:01「我该发什么消息呢」那轮持续到 API call #124+，尚未走完 finalize）。`sync_turn` 只在整轮（含全部 tool call）结束后由 `turn_finalizer._mirror_turn_to_memory` 提交，库 mtime 停在 18:27 属中途未落盘，非写失败。
 
-## 仍待坐实（写路径，2026-12-14 21:44 更新）
+## 仍待坐实（写路径，2026-12-14 21:46 更新）
 
 - 桥侧写路径已证：隔离探针 `sync_turn`（21:24:05，`written=2`）真实落盘——items 548→551、recall_events 303→304，新增含反思条（reflect_plan_loop 在 Rust 桥下触发）。证明 Rust `write` 在 3.14 生产解释器下可用，非假设。
-- 生产写路径未落盘的原因已收敛：21:01「我该发什么消息呢」与 21:07「部署窗口…」两轮在 finalize 之前被网关的 **session hygiene 压缩**接管（21:19:23–21:19:40 压缩窗口内新 agent 初始化、provider 重新 registered/activated），干净的 finalize→mirror→sync_all 没有在旧会话上跑完；21:19:40 之后插入的「1」轮仍在进行（API call #69+，未收束）。这不是 Rust 故障，是长会话压缩切换的框架行为。
-- 已排除：fork 抑制（`_agent_context` 为 primary 时不触发）、作用域门（无 refused 日志）、卡死门（stall 30s/4 次阈值，日志无 stuck 警告）、`_primary` 守卫（探针已证 True 时可写）、`_provider_sync_accepts`（插件签名含 messages/turn_author）。
-- 判据：当前轮（21:19:40「1」起）收束后应出现生产 `sync_turn ok` 且 DB/WAL mtime 推进、items 增长。若仍缺失，则查 finalize 的 `vetoed/interrupted` 分支与 `sync_all` 的 `_strip_skill_scaffolding` 空结果门。
+- 生产 finalize→sync 已证在跑：21:45:40 新会话 `91b06f06` 出现 `sync_turn skipped, reason=not_primary, written=0`——这说明 `_mirror_turn_to_memory → _sync_external_memory_for_turn → sync_all → _call_unless_stalled → provider.sync_turn` 全链已执行，插件守卫 `_primary=False` 在该会话（agent_context 非 primary）下正确短路并记账。框架侧无静默丢失：要么落盘、要么显式 skipped，均经探针与 metrics 双证。
+- 21:01/21:07 两轮未落盘的原因：被网关 session hygiene 压缩接管（21:19:23–21:19:40 压缩窗口内新 agent 初始化、provider 重新 registered/activated），旧会话的 finalize→mirror 未跑完即切换；21:19:40 的「1」轮仍在进行（API call #69+，未收束）。这是长会话压缩切换的框架行为，非 Rust 故障。
+- 已排除：fork 抑制（`_agent_context` 为 primary 时不触发）、作用域门（无 refused 日志）、卡死门（stall 30s/4 次阈值，日志无 stuck 警告）、`_primary` 守卫（探针已证 True 时可写、False 时显式 skipped）、`_provider_sync_accepts`（插件签名含 messages/turn_author）。
+- 判据：主会话（`20261214_154828_5459ca`）当前轮收束后应出现 `sync_turn ok`（primary 会话）且 DB/WAL mtime 推进、items 增长。若仍为 skipped，则查该会话的 `agent_context` 注入值。
 
 ## 回切
 
