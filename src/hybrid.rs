@@ -55,12 +55,12 @@ fn fresh_quota(mut hits: Vec<Hit>, k: usize, quota: i64) -> Vec<Hit> {
     head
 }
 
-fn record_event_wrap(core: &MemoryCore, q: &str, k: usize, hits: &[Hit], mode: &str, route_stats: Option<Value>) {
-    if !core.slot_bool_pub("recall_events", true) { return; }
+fn record_event_wrap(core: &MemoryCore, q: &str, k: usize, hits: &[Hit], mode: &str, route_stats: Option<Value>) -> String {
+    if !core.slot_bool_pub("recall_events", true) { return String::new(); }
     let now = crate::now_seconds();
     let rid = crate::new_public_id("Q", now);
     let _ = core.ledger_record(&crate::LedgerRecord {
-        recall_id: rid, ts: now, query: q.to_string(), mode: mode.to_string(),
+        recall_id: rid.clone(), ts: now, query: q.to_string(), mode: mode.to_string(),
         scope: None, k: k as i64,
         selected_ids: hits.iter().map(|h| h.item.id.clone()).collect(),
         scores: hits.iter().map(|h| r6(h.score)).collect(),
@@ -68,6 +68,7 @@ fn record_event_wrap(core: &MemoryCore, q: &str, k: usize, hits: &[Hit], mode: &
         budget_used: None, dropped: 0, route_stats,
         parent_id: None, policy_id: Some(core.policy_snapshot(mode)),
     });
+    rid
 }
 
 impl MemoryCore {
@@ -284,7 +285,15 @@ impl MemoryCore {
         let intel_on = self.slot_bool_pub("intelligence_enabled", false) || has_emb;
         if !intel_on || !has_emb {
             let mut o = opts.clone();
-            o.return_meta = true;
+            if opts.return_meta {
+                o.return_meta = true;
+                let v = self.query_full(q, k, &o).unwrap_or(json!({"hits": []}));
+                // Python fallback calls query() WITHOUT return_meta here, which
+                // returns a plain list; callers that asked for meta get the
+                // query meta dict (hits/quarantine/query_id/...), which already
+                // satisfies the .get("hits")/.get("recall_id") contract.
+                return v;
+            }
             return self.query_full(q, k, &o).unwrap_or(Value::Array(vec![]));
         }
         // channels: lexical (levels item+chunk), vector, structured, graph, schema
@@ -400,11 +409,22 @@ impl MemoryCore {
             out = crate::diversity::dpp_order(out, 32, crate::diversity::RIDGE);
         }
         out.truncate(k);
-        if record_event {
-            record_event_wrap(self, q, k, &out, "hybrid_v2", None);
-        }
+        let rid = if record_event {
+            record_event_wrap(self, q, k, &out, "hybrid_v2", Some(json!({
+                "weights": w, "channels": channel_names,
+                "actual_source": "hybrid_v2", "degraded": false, "degraded_reason": "",
+            })))
+        } else { String::new() };
         let _ = schema_on;
-        Value::Array(out.iter().map(|h| serde_json::to_value(h).unwrap()).collect())
+        let hits_val = Value::Array(out.iter().map(|h| serde_json::to_value(h).unwrap()).collect());
+        if opts.return_meta {
+            // Python: {"hits", "recall_id", "channels", "weights"}; recall_id is
+            // the _record_event id (None when record_event=False -> empty string
+            // here, which attribute_recall callers treat as "no id").
+            json!({"hits": hits_val, "recall_id": rid, "channels": channel_names, "weights": w})
+        } else {
+            hits_val
+        }
     }
 
     pub fn schema_channel(&self, q: &str, k: usize, as_of: Option<f64>, scope: Option<&str>, safe: bool) -> Vec<Hit> {
