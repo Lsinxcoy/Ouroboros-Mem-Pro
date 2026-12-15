@@ -415,6 +415,15 @@ impl MemoryCore {
                 "actual_source": "hybrid_v2", "degraded": false, "degraded_reason": "",
             })))
         } else { String::new() };
+        // W4 parity: hybrid must write the consume audit under the same
+        // recall_id, else record_utility(query_id=rid) can never verify the
+        // delivered ids (Python query() path writes it; hybrid bypassed it).
+        if record_event && !rid.is_empty() {
+            let _ = self.store.log(now, "consume", None, &json!({
+                "query_id": rid,
+                "ids": out.iter().map(|h| h.item.id.clone()).collect::<Vec<_>>(),
+            }));
+        }
         let _ = schema_on;
         let hits_val = Value::Array(out.iter().map(|h| serde_json::to_value(h).unwrap()).collect());
         if opts.return_meta {
