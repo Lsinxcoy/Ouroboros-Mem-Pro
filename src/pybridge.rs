@@ -99,7 +99,7 @@ fn query_opts_from_kwargs(kwargs: Option<&Bound<'_, PyDict>>) -> crate::QueryOpt
 }
 
 #[cfg(feature = "python")]
-#[pyclass(name = "MemoryCore", module = "ouroboros_mem_rust", unsendable)]
+#[pyclass(name = "MemoryCore", module = "ouroboros_mem_rust")]
 pub struct PyMemoryCore {
     inner: std::sync::Arc<crate::MemoryCore>,
 }
