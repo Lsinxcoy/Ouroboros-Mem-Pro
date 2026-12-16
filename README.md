@@ -10,7 +10,7 @@ Python 写的库可由 Rust 打开读写，Rust 写的库可由 Python 读取检
   jobs、introspection、hybrid/expanded/schema 通道、recall 16 策略、reflection 四探针 +
   plan/execute、蒸馏、intelligence（contracts/entities/extractor/ingest/pages/schema/vector）、
   provider 生命周期适配、REST 分发、MCP 工具分发、eval 基准、OpenAI 兼容适配器（宿主 trait）。
-- 测试：`cargo test` 共 31 通过（`test_core` 9 + `test_full` 11 + 单元 11）。
+- 测试：`cargo test` 共 32 通过（`test_core` 10 + `test_full` 11 + 单元 11）。
 - 行数：`src/` 合计约 14,000 行（含 recall/intelligence 子包）。
 
 ## 并发模型
