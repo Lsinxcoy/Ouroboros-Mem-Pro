@@ -1415,14 +1415,17 @@ impl MemoryCore {
             return json!({"restored": false, "reason": "not-found", "id": item_id});
         };
         let now = crate::now_seconds();
+        // PORT47 B4 parity：Python restore 写 audit(action=restore)+version；
+        // tier 仅 archived->short（非 archived 不强制 short）。
         let ok = self.store.with_conn(|c| {
-            Ok(c.execute("UPDATE items SET tier='short', archived_at=NULL, valid_to=NULL WHERE id=?1", params![item_id]).unwrap_or(0) > 0)
+            Ok(c.execute("UPDATE items SET tier = CASE WHEN tier='archived' THEN 'short' ELSE tier END, archived_at=NULL, valid_to=NULL WHERE id=?1", params![item_id]).unwrap_or(0) > 0)
         }).unwrap_or(false);
         if ok {
             let _ = self.store.with_conn(|c| {
                 crate::store::add_version(c, item_id, item.version + 1, Some(&item.content), now, "restore", &[]);
                 Ok::<(), crate::OuroError>(())
             });
+            let _ = self.store.log(now, "restore", Some(item_id), &json!({"reason": "restore"}));
         }
         json!({"restored": ok, "id": item_id,
                "tier": if item.tier == "archived" { "short".to_string() } else { item.tier.clone() },
@@ -1802,34 +1805,53 @@ impl MemoryCore {
     }
 
     pub fn update_item_surf(&self, item_id: &str, content: &str, source: &Source, importance: Option<f64>) -> crate::Result<Value> {
+        // PORT47 B4 parity：Python 语义 = invalidate 旧条 + write 新版（新 id）+
+        // structured.supersedes + supersedes 边，返回 {updated, old_id, id, status}。
+        // 旧 Rust 原地更新会破坏版本链可查询性（历史行不可见），弃之。
         let Some(old) = self.get_item(item_id)? else {
             return err("unknown item");
         };
+        if old.protected != 0 {
+            return err("protected item: use revise_identity()");
+        }
+        if content.trim().is_empty() {
+            return err("content is empty");
+        }
         let now = crate::now_seconds();
-        let digest = crate::content_hash(content);
-        let version = old.version + 1;
-        let prov = json!({"session": source.session, "tool": source.tool, "ref": source.ref_, "parents": [item_id]});
-        let _ = self.store.with_conn(|c| {
-            crate::store::update_content(c, item_id, content, &digest, importance.or(Some(old.importance)), None, Some(&prov));
-            Ok::<(), crate::OuroError>(())
-        });
-        let _ = self.store.with_conn(|c| {
-            crate::store::add_version(c, item_id, version, Some(content), now, "update", &[item_id.to_string()]);
-            Ok::<(), crate::OuroError>(())
-        });
-        let _ = self.store.log(now, "update", Some(item_id), &json!({"version": version}));
-        Ok(json!({"id": item_id, "status": "updated", "version": version}))
+        let _ = self.invalidate(item_id, "update");
+        let mut st: Map<String, Value> = old.structured.clone()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        st.insert("supersedes".into(), json!(item_id));
+        let mut o = crate::WriteOpts::default();
+        o.importance = Some(importance.unwrap_or(old.importance));
+        o.structured = Some(st);
+        o.slot = old.slot.clone();
+        o.scope = if old.scope.is_empty() { None } else { Some(old.scope.clone()) };
+        o.node_type = Some(old.node_type.clone());
+        o.memory_type = Some(old.memory_type.clone());
+        o.network = Some(old.network.clone());
+        o.memory_tier = Some(old.memory_tier.clone());
+        let kind = if old.kind.is_empty() { "semantic" } else { &old.kind };
+        let r = self.write(kind, content, source, &o)?;
+        let new_id = r.id.clone().unwrap_or_default();
+        let _ = self.link_derived(&new_id, item_id, "supersedes");
+        Ok(json!({"updated": true, "old_id": item_id, "id": new_id, "status": r.status}))
     }
 
     pub fn delete_item_surf(&self, item_id: &str, reason: &str) -> crate::Result<Value> {
-        let Some(_old) = self.get_item(item_id)? else {
-            return err("unknown item");
+        // PORT47 B4 parity：Python 返回形状 {deleted, id, reason}；不存在/受保护
+        // 不抛错（返回 deleted=false+reason），仅真实删除才写 audit。
+        let Some(old) = self.get_item(item_id)? else {
+            return Ok(json!({"deleted": false, "reason": "not-found", "id": item_id}));
         };
+        if old.protected != 0 {
+            return Ok(json!({"deleted": false, "reason": "protected", "id": item_id}));
+        }
         let now = crate::now_seconds();
-        self.set_valid_to(item_id, now);
-        let _ = self.store.log(now, "delete", Some(item_id), &json!({"reason": if reason.is_empty() { "delete" } else { reason }}));
-        let _ = self.invalidate(item_id, reason);
-        Ok(json!({"id": item_id, "status": "deleted"}))
+        let ok = self.invalidate(item_id, reason)?;
+        let _ = self.store.log(now, "item.delete", Some(item_id), &json!({"reason": reason, "by": "api"}));
+        Ok(json!({"deleted": ok, "id": item_id, "reason": "soft-delete"}))
     }
 
     pub fn schema_info_surf(&self) -> Value {

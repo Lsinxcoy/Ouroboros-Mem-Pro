@@ -586,6 +586,119 @@ impl PyMemoryCore {
         Ok(to_py_value(py, &v))
     }
 
+    // ---- PORT47 B4：写变异族（副本库验证；purge/forget 不可逆点见方案） ----
+    #[pyo3(signature = (item_id, content, source=None, reason="update"))]
+    fn update_item(&self, py: Python<'_>, item_id: String, content: String,
+                   source: Option<&Bound<'_, PyDict>>, reason: &str) -> PyResult<PyObject> {
+        let _ = reason;
+        let src = source.map(source_from_dict).unwrap_or_else(|| crate::Source::new("interaction", 0.6));
+        match self.core().update_item_surf(&item_id, &content, &src, None) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (item_id, reason="delete", by="api"))]
+    fn delete_item(&self, py: Python<'_>, item_id: String, reason: &str, by: &str) -> PyResult<PyObject> {
+        let _ = by;
+        match self.core().delete_item_surf(&item_id, reason) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (item_id, hard=false, reason=""))]
+    fn purge(&self, py: Python<'_>, item_id: String, hard: bool, reason: &str) -> PyResult<PyObject> {
+        let v = self.core().purge_item_surf(&item_id, hard, reason);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (policy="retention", dry_run=true))]
+    fn forget(&self, py: Python<'_>, policy: &str, dry_run: bool) -> PyResult<PyObject> {
+        match self.core().forget_surf(policy, dry_run) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    fn restore(&self, py: Python<'_>, item_id: String) -> PyResult<PyObject> {
+        let v = self.core().restore_item(&item_id);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (item_id, tier=None))]
+    fn promote(&self, py: Python<'_>, item_id: String, tier: Option<String>) -> PyResult<PyObject> {
+        match self.core().promote_item(&item_id, tier.as_deref()) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (item, now=None))]
+    fn retention_of(&self, py: Python<'_>, item: &Bound<'_, PyDict>, now: Option<f64>) -> PyResult<f64> {
+        let _ = py;
+        let parse = |k: &str, def: &str| -> String {
+            item.get_item(k).ok().flatten()
+                .and_then(|v| v.extract::<Option<String>>().ok().flatten())
+                .unwrap_or_else(|| def.into())
+        };
+        let pf = |k: &str, def: f64| -> f64 {
+            item.get_item(k).ok().flatten()
+                .and_then(|v| v.extract::<Option<f64>>().ok().flatten())
+                .unwrap_or(def)
+        };
+        let pi = |k: &str, def: i64| -> i64 {
+            item.get_item(k).ok().flatten()
+                .and_then(|v| v.extract::<Option<i64>>().ok().flatten())
+                .unwrap_or(def)
+        };
+        let it = crate::Item {
+            id: parse("id", ""),
+            kind: parse("kind", "semantic"),
+            content: parse("content", ""),
+            structured: None,
+            source_type: parse("source_type", "interaction"),
+            source_ref: None,
+            source_trust: pf("source_trust", 0.6),
+            authority: parse("authority", "user"),
+            provenance: None,
+            tainted: pi("tainted", 0),
+            tier: parse("tier", "short"),
+            importance: pf("importance", 0.5),
+            importance_llm: None,
+            confidence: pf("confidence", 0.5),
+            created_at: pf("created_at", 0.0),
+            last_access: pf("last_access", 0.0),
+            access_count: pi("access_count", 0),
+            decay_rate: pf("decay_rate", 0.0),
+            negative: parse("negative", "") == "1" || parse("negative", "") == "true",
+            hash: parse("hash", ""),
+            compiled_at: None,
+            split: parse("split", ""),
+            valid_from: None,
+            valid_to: None,
+            depth: None,
+            slot: None,
+            polarity: pi("polarity", 0),
+            scope: parse("scope", ""),
+            support: pi("support", 0),
+            version: pi("version", 0),
+            node_type: parse("node_type", "fact"),
+            memory_type: parse("memory_type", "normal"),
+            network: parse("network", "semantic"),
+            memory_tier: parse("memory_tier", "semantic"),
+            skill_kind: None,
+            content_bg: Some(parse("content_bg", "")),
+            schema_unit: None,
+            protected: pi("protected", 0),
+            archived_at: None,
+            source_channel: None,
+            gate_status: None,
+            m_source: None,
+        };
+        Ok(self.core().retention_of_item(&it, now))
+    }
+
     #[pyo3(signature = (item_id, reason="", by="", cascade=false))]
     fn invalidate(&self, py: Python<'_>, item_id: String, reason: &str, by: &str, cascade: bool) -> PyResult<PyObject> {
         let _ = by;
