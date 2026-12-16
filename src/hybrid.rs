@@ -319,7 +319,7 @@ impl MemoryCore {
             f.entry("schema_unit".to_string()).or_insert_with(|| json!(0));
             lo.filters = Some(f);
         }
-        let lexical = query_with(self, q, k.max(32), &lo);
+        let lexical = query_with(self, q, k.max(16), &lo);
         add_channel("lexical", lexical, &mut rankings, &mut channel_names, &mut by_id);
         // vector channel (fail-open)
         let qvec = {
@@ -335,15 +335,41 @@ impl MemoryCore {
                 let g = self.intel.embedder.lock().unwrap();
                 g.as_ref().unwrap().spec().model_id.clone()
             };
-            let vh = self.store.with_conn(|c| {
-                Ok(crate::intelligence::vector_index::search(c, &qvec, k.max(32), &model_id, None))
-            }).unwrap_or_default();
+            let vh: Vec<crate::intelligence::VectorHit> = {
+                // Python parity：宿主注入 vector_index 时优先走宿主 search（_vector()）；
+                // 未注入则走内置 SQLite 精确索引。
+                let host: Option<Vec<crate::intelligence::VectorHit>> = {
+                    let g = self.intel.vector_index.lock().unwrap();
+                    g.as_ref().map(|vi| vi.search(&qvec, k.saturating_mul(2).max(16), &model_id, None))
+                };
+                match host {
+                    Some(v) => v,
+                    None => self.store.with_conn(|c| {
+                        Ok(crate::intelligence::vector_index::search(c, &qvec, k.saturating_mul(2).max(16), &model_id, None))
+                    }).unwrap_or_default(),
+                }
+            };
             let mut vhits: Vec<Hit> = Vec::new();
+            let at = opts.as_of.unwrap_or(now);
             for v in vh {
                 if let Some(it) = self.get_item(&v.item_id).ok().flatten() {
+                    // Python parity（query_hybrid_v2）：_active 过滤（archived/valid_to/
+                    // scope/safe）+ item_vectors.content_hash 校验，后才算向量命中。
+                    if it.tier == "archived" { continue; }
+                    if let Some(vt) = it.valid_to { if vt <= at { continue; } }
+                    if let Some(sc) = opts.scope.as_deref() { if it.scope != sc { continue; } }
+                    if opts.safe && it.tainted != 0 { continue; }
+                    let meta_ok: Option<String> = self.store.with_conn(|c| {
+                        Ok(c.query_row(
+                            "SELECT content_hash FROM item_vectors WHERE item_id=?1 AND model_id=?2",
+                            rusqlite::params![v.item_id, model_id],
+                            |r| r.get::<_, Option<String>>(0)).ok().flatten())
+                    }).unwrap_or(None);
+                    if meta_ok.as_deref() != Some(it.hash.as_str()) { continue; }
                     let mut h = crate::make_hit(&it, now, 0.0, None);
                     h.score = r6(v.score);
-                    h.breakdown.insert("vector".into(), json!(true));
+                    h.breakdown.insert("vector".into(), json!(v.score));
+                    h.breakdown.insert("fusion".into(), json!("rrf"));
                     vhits.push(h);
                 }
             }
@@ -409,8 +435,17 @@ impl MemoryCore {
             }
         }
         sort_score_id(&mut out);
-        if rerank_flag && out.len() >= 3 {
-            out = crate::diversity::dpp_order(out, 32, crate::diversity::RIDGE);
+        if rerank_flag {
+            // Python parity（query_hybrid_v2）：rerank=True 且宿主 reranker 有绑定时
+            // 调 `self._reranker.rerank(q, out, k=k)`；无绑定则不重排——
+            // Python hybrid_v2 没有 DPP 步骤（旧 Rust 用 dpp_order 顶替属偏差）。
+            let reranked: Option<Vec<Hit>> = {
+                let g = self.intel.reranker.lock().unwrap();
+                g.as_ref().map(|rr| rr.rerank(q, &out, k))
+            };
+            if let Some(r) = reranked {
+                out = r;
+            }
         }
         out.truncate(k);
         let rid = if record_event {

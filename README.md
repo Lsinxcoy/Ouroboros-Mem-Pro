@@ -56,10 +56,17 @@ Python 写的库可由 Rust 打开读写，Rust 写的库可由 Python 读取检
 - OpenAI 适配器默认 http 传输走 `TcpStream`；https 需宿主注入 Transport hook。
 - REST 为框架无关分发器（`handle_rest`），未内置 HTTP server；宿主自行监听并转发。
 - utility 侧车文件 `<db>.utility.json` 与 Python 同名同格式。
-- 宿主注入的 `reranker` / `vector_index` 在 Rust 核心路径**未被消费**：`bind_intelligence`
-  可绑定并反映在返回布尔里，但查询/索引仍用内置逻辑（宿主 reranker 不参与重排、
-  `vector_index` 被内置 SQLite 精确索引取代）。`embedder/extractor/schema_linker/
-  schema_updater` 四件已真接线（`parity_d4.py` 验证）。
+- 宿主注入的 6 件组件全部真接线（`parity_d4.py` 验证）：`embedder/extractor/schema_linker/
+  schema_updater` 之外，`reranker`（`query_hybrid_v2(rerank=True)` 调 `reranker.rerank`，
+  原 Rust 用 `dpp_order` 顶替、已按 Python 去掉）与 `vector_index`（`index_items` 写宿主
+  `upsert`；`query_hybrid_v2` 向量道先宿主 `search`，再做 `_active` + `item_vectors`
+  content_hash 过滤；未绑定时走内置 SQLite 精确索引）均已消费。
+- `query_hybrid_v2` 通道构造存在既有偏差（非本次引入，未覆盖于 `parity_*.py`）：空通道
+  Rust 仍入列（Python 非空才 append）；structured 道不含 slot 文本、未按 `[:max(k,16)]`
+  截断、`schema_on` 时 Python 跳过；graph 道 Rust 用 refs 邻居而 Python 用
+  `EntityGraph.expand(lexical top5, hops=1)`；RRF 缺省权重 0.1 vs 0.0；无通道 fallback
+  缺失。实测 `rerank=True` 传给宿主 reranker 的候选数 77 vs 19 → 重排排序不同
+  （`rerank=False` 的 top-5 命中 id 一致）。→ 待专项对齐（中等工作量）。
 - `gate_score` 未建模进 `Item` 结构体；桥面 `get_item` 经直读库补齐该列（键集与
   Python `_row(SELECT *)` 对齐）。
 

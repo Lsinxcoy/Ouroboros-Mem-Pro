@@ -1706,7 +1706,7 @@ impl crate::intelligence::Reranker for PyRerankerAdapter {
             let _ = kw.set_item("k", k);
             let Ok(res) = obj.call_method("rerank", (query, py_hits), Some(&kw)) else { return hits.to_vec() };
             let items = res.extract::<Vec<PyObject>>().unwrap_or_default();
-            let out: Vec<crate::Hit> = items.iter().filter_map(|o| {
+            items.iter().filter_map(|o| {
                 let v = py_obj_to_value(py, o.bind(py))?;
                 let item: crate::Item = serde_json::from_value(v.get("item")?.clone()).ok()?;
                 Some(crate::Hit {
@@ -1714,8 +1714,7 @@ impl crate::intelligence::Reranker for PyRerankerAdapter {
                     score: v.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0),
                     breakdown: v.get("breakdown").and_then(|b| b.as_object()).cloned().unwrap_or_default(),
                 })
-            }).collect();
-            if out.is_empty() { hits.to_vec() } else { out }
+            }).collect()
         })
     }
 }

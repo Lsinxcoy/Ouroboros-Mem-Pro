@@ -370,11 +370,21 @@ impl MemoryCore {
                         Some(&json!({"error": format!("dim mismatch: {} != {}", vec.len(), spec_dim)})));
                     return json!({"indexed": indexed, "error": format!("dim mismatch: {} != {}", vec.len(), spec_dim)});
                 }
-                let _ = self.store.with_conn(|c| {
-                    vector_index::upsert(c, &it.id, vec, &mid, &it.hash, now, spec_dim)
-                        .map_err(|e| crate::OuroError::InvalidPayload(e))?;
-                    Ok::<(), crate::OuroError>(())
-                });
+                // Python parity：宿主注入 vector_index 时写入宿主 `_vector().upsert`，
+                // 否则写内置 SQLite 精确索引（intelligence::vector_index）。
+                let has_host_vi = self.intel.vector_index.lock().unwrap().is_some();
+                if has_host_vi {
+                    let g = self.intel.vector_index.lock().unwrap();
+                    if let Some(vi) = g.as_ref() {
+                        vi.upsert(&it.id, vec, &mid, &it.hash, now);
+                    }
+                } else {
+                    let _ = self.store.with_conn(|c| {
+                        vector_index::upsert(c, &it.id, vec, &mid, &it.hash, now, spec_dim)
+                            .map_err(|e| crate::OuroError::InvalidPayload(e))?;
+                        Ok::<(), crate::OuroError>(())
+                    });
+                }
                 indexed += 1;
             }
             idx = end;
