@@ -27,7 +27,8 @@ Python 写的库可由 Rust 打开读写，Rust 写的库可由 Python 读取检
   （写变异 7 方法 + 审计行数增量）、`tests/parity_b5.py`（维护/作业/reflect/graph/重载配置）、
   `tests/parity_c57.py`（C 组 52 方法）、`tests/parity_d4.py`（D 组 4 方法 + 适配器真接线：
   extractor→ingest_turn、embedder→index_items + NFKC 同哈希）、`tests/parity_hard.py`
-  （purge(hard=True) / forget(dry_run=False)），均在**同库双副本**上双侧同调逐项比对，全绿。
+  （purge(hard=True) / forget(dry_run=False)）、`tests/parity_hybrid.py`（query_hybrid_v2
+  14 变体），均在**同库双副本**上双侧同调逐项比对，全绿。
 - 构建（双解释器各一份 `.pyd`）：
   ```bash
   # CPython 3.14（生产 Gateway）
@@ -61,12 +62,11 @@ Python 写的库可由 Rust 打开读写，Rust 写的库可由 Python 读取检
   原 Rust 用 `dpp_order` 顶替、已按 Python 去掉）与 `vector_index`（`index_items` 写宿主
   `upsert`；`query_hybrid_v2` 向量道先宿主 `search`，再做 `_active` + `item_vectors`
   content_hash 过滤；未绑定时走内置 SQLite 精确索引）均已消费。
-- `query_hybrid_v2` 通道构造存在既有偏差（非本次引入，未覆盖于 `parity_*.py`）：空通道
-  Rust 仍入列（Python 非空才 append）；structured 道不含 slot 文本、未按 `[:max(k,16)]`
-  截断、`schema_on` 时 Python 跳过；graph 道 Rust 用 refs 邻居而 Python 用
-  `EntityGraph.expand(lexical top5, hops=1)`；RRF 缺省权重 0.1 vs 0.0；无通道 fallback
-  缺失。实测 `rerank=True` 传给宿主 reranker 的候选数 77 vs 19 → 重排排序不同
-  （`rerank=False` 的 top-5 命中 id 一致）。→ 待专项对齐（中等工作量）。
+- `query_hybrid_v2` 已按 Python 逐段对齐（2026-12-16）：空通道不入列、lexical `max(k,16)`、
+  vector `max(k*2,16)` + allowed_item_ids(schema_on)、structured 含 slot 文本/`[:max(k,16)]`
+  截断/schema_on 跳过、graph 用 `EntityGraph.expand(lexical top5, hops=1)`、schema 道
+  `use_schema` 覆盖 + `schema_retrieval_weight`、RRF 缺省权重 0.0、无通道 fallback；
+  `tests/parity_hybrid.py`（14 变体：plain/k8/weights/scope/use_schema/norecord/rerank）全绿。
 - `gate_score` 未建模进 `Item` 结构体；桥面 `get_item` 经直读库补齐该列（键集与
   Python `_row(SELECT *)` 对齐）。
 
