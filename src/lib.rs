@@ -2428,10 +2428,33 @@ impl MemoryCore {
             out.insert("hit_rate".into(), if effective > 0 { json!(with_hits as f64 / effective as f64) } else { Value::Null });
             out.insert("zero_rate".into(), if effective > 0 { json!(n_zero as f64 / effective as f64) } else { Value::Null });
             out.insert("n_selected".into(), json!(n_selected));
-            out.insert("n_unique_selected".into(), json!(0));
+            // PORT47 B2 parity: Python n_unique_selected (COUNT DISTINCT json_each)
+            // + by_mode 分组（mode/hit_rate/n_zero），与 measure.py:156 同口径。
+            let unique: i64 = if n > 0 {
+                let usql = format!("SELECT COUNT(DISTINCT je.value) FROM recall_events, json_each(recall_events.selected_ids) AS je{where_clause}");
+                let mut ustmt = c.prepare(&usql)?;
+                ustmt.query_row(rusqlite::params_from_iter(bind.iter()), |r| r.get(0))?
+            } else { 0 };
+            out.insert("n_unique_selected".into(), json!(unique));
             out.insert("attributed".into(), json!(attributed));
             out.insert("used_rate".into(), if attributed > 0 { json!(used_any as f64 / attributed as f64) } else { Value::Null });
             out.insert("avg_k".into(), if n > 0 { json!(avg_k) } else { Value::Null });
+            let bsql = format!("SELECT mode, COUNT(*), COALESCE(SUM(CASE WHEN n_hits > 0 THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN zero_result = 1 THEN 1 ELSE 0 END),0) FROM recall_events{where_clause} GROUP BY mode ORDER BY mode");
+            let mut bstmt = c.prepare(&bsql)?;
+            let mut brows = bstmt.query(rusqlite::params_from_iter(bind.iter()))?;
+            let mut by_mode: Vec<Value> = Vec::new();
+            while let Some(r) = brows.next()? {
+                let m: i64 = r.get(1)?;
+                let wh: i64 = r.get(2)?;
+                by_mode.push(json!({
+                    "mode": r.get::<_, Option<String>>(0)?,
+                    "n": m,
+                    "hit_rate": if m > 0 { json!(wh as f64 / m as f64) } else { Value::Null },
+                    "n_zero": r.get::<_, i64>(3)?,
+                }));
+            }
+            drop(brows); drop(bstmt);
+            out.insert("by_mode".into(), Value::Array(by_mode));
             Ok(out)
         })
     }

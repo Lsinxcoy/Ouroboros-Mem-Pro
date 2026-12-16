@@ -390,6 +390,116 @@ impl PyMemoryCore {
         Ok(to_py_value(py, &v))
     }
 
+    // ---- PORT47 B2：只读批（24 中本批 18 方法；6 样板已在上） ----
+    #[pyo3(signature = (split=None, generation=None, session=None, limit=None))]
+    fn traces(&self, py: Python<'_>, split: Option<String>, generation: Option<i64>,
+              session: Option<String>, limit: Option<usize>) -> PyResult<PyObject> {
+        let rows = self.core().store.with_conn(|c| {
+            Ok(crate::store::list_traces(c, split.as_deref(), generation, session.as_deref(), limit))
+        }).unwrap_or_default();
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    #[pyo3(signature = (mode=None, since=None))]
+    fn retrieval_stats(&self, py: Python<'_>, mode: Option<String>, since: Option<f64>) -> PyResult<PyObject> {
+        let v = self.core().retrieval_stats_surf(mode.as_deref(), since);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (limit=100, mode=None))]
+    fn retrieval_events(&self, py: Python<'_>, limit: usize, mode: Option<String>) -> PyResult<PyObject> {
+        let rows = self.core().retrieval_events_surf(limit, mode.as_deref());
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    #[pyo3(signature = (hours=24))]
+    fn write_stats(&self, py: Python<'_>, hours: i64) -> PyResult<PyObject> {
+        let v = self.core().write_stats_surf(hours);
+        Ok(to_py_value(py, &v))
+    }
+
+    fn route_stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = self.core().route_stats_value();
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (since_ts=0.0))]
+    fn audit(&self, py: Python<'_>, since_ts: f64) -> PyResult<PyObject> {
+        let rows = self.core().audit_surf(since_ts);
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    #[pyo3(signature = (name=None, pair_id=None, limit=1000))]
+    fn effects(&self, py: Python<'_>, name: Option<String>, pair_id: Option<String>, limit: usize) -> PyResult<PyObject> {
+        let rows = self.core().effects_surf(name.as_deref(), pair_id.as_deref(), limit);
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    #[pyo3(signature = (name=None))]
+    fn effect_summary(&self, py: Python<'_>, name: Option<String>) -> PyResult<PyObject> {
+        let rows = self.core().effect_summary_surf(name.as_deref());
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    #[pyo3(signature = (memory_id=None, limit=1000))]
+    fn provenance_chain(&self, py: Python<'_>, memory_id: Option<String>, limit: usize) -> PyResult<PyObject> {
+        let rows = self.core().provenance_chain_surf(memory_id.as_deref(), limit);
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    #[pyo3(signature = (memory_id=None))]
+    fn verify_provenance(&self, py: Python<'_>, memory_id: Option<String>) -> PyResult<PyObject> {
+        let v = self.core().verify_provenance_surf(memory_id.as_deref());
+        Ok(to_py_value(py, &v))
+    }
+
+    fn schema_info(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = self.core().schema_info_surf();
+        Ok(to_py_value(py, &v))
+    }
+
+    fn chunks(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let rows = self.core().chunks_surf();
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    #[pyo3(signature = (metric, from_tick=0, to_tick=None))]
+    fn series(&self, py: Python<'_>, metric: String, from_tick: usize, to_tick: Option<usize>) -> PyResult<PyObject> {
+        let rows = self.core().series_surf(&metric, from_tick, to_tick);
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    #[pyo3(signature = (item_id=None, direction="both"))]
+    fn schema_links(&self, py: Python<'_>, item_id: Option<String>, direction: &str) -> PyResult<PyObject> {
+        let rows = self.core().schema_links_surf(item_id.as_deref(), direction);
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    #[pyo3(signature = (limit=100))]
+    fn maintenance_receipts(&self, py: Python<'_>, limit: usize) -> PyResult<PyObject> {
+        let rows = self.core().maintenance_receipts_surf(limit);
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    #[pyo3(signature = (status=None, limit=100))]
+    fn jobs_list(&self, py: Python<'_>, status: Option<String>, limit: usize) -> PyResult<PyObject> {
+        let rows = self.core().jobs_list_surf(status.as_deref(), limit);
+        Ok(to_py_value(py, &Value::Array(rows)))
+    }
+
+    fn jobs_stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = self.core().jobs_stats_surf();
+        Ok(to_py_value(py, &v))
+    }
+
+    #[getter]
+    fn trust_threshold(&self) -> f64 {
+        match self.core().config.map.get("trust_threshold") {
+            Some(v) => v.as_f64().unwrap_or(0.5),
+            None => 0.5,
+        }
+    }
+
     #[pyo3(signature = (item_id, reason="", by="", cascade=false))]
     fn invalidate(&self, py: Python<'_>, item_id: String, reason: &str, by: &str, cascade: bool) -> PyResult<PyObject> {
         let _ = by;
