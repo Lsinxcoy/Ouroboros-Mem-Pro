@@ -17,9 +17,12 @@ fn py_err(e: impl std::fmt::Display) -> PyErr {
 
 #[cfg(feature = "python")]
 fn to_py_value(py: Python<'_>, v: &Value) -> PyObject {
+    // P2-7: 桥层永不 panic——json 导入/解析失败回退 PyNone 而非 expect。
     let txt = serde_json::to_string(v).unwrap_or_else(|_| "null".into());
-    let json_mod = py.import("json").expect("json module");
-    json_mod.call_method1("loads", (txt,)).expect("json.loads").unbind()
+    let Ok(json_mod) = py.import("json") else { return py.None() };
+    json_mod.call_method1("loads", (txt,))
+        .map(|o| o.unbind())
+        .unwrap_or_else(|_| py.None())
 }
 
 #[cfg(feature = "python")]
@@ -294,15 +297,20 @@ impl PyMemoryCore {
     #[pyo3(signature = (session, goal=None, state=None))]
     fn update_working_state(&self, py: Python<'_>, session: String, goal: Option<&Bound<'_, PyAny>>, state: Option<&Bound<'_, PyAny>>) -> PyResult<PyObject> {
         let goal_val: Option<Value> = goal.map(|g| {
+            // P2-7: json dumps 失败回退 null（不 expect panic 跨 FFI）
             let py2 = py;
-            let json_mod = py2.import("json").expect("json");
-            let s = json_mod.call_method1("dumps", (g,)).expect("dumps").extract::<String>().unwrap_or_else(|_| "null".into());
+            let s = py2.import("json").ok()
+                .and_then(|m| m.call_method1("dumps", (g,)).ok())
+                .and_then(|o| o.extract::<String>().ok())
+                .unwrap_or_else(|| "null".into());
             serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
         });
         let state_val: Option<Value> = state.map(|s| {
             let py2 = py;
-            let json_mod = py2.import("json").expect("json");
-            let txt = json_mod.call_method1("dumps", (s,)).expect("dumps").extract::<String>().unwrap_or_else(|_| "{}".into());
+            let txt = py2.import("json").ok()
+                .and_then(|m| m.call_method1("dumps", (s,)).ok())
+                .and_then(|o| o.extract::<String>().ok())
+                .unwrap_or_else(|| "{}".into());
             serde_json::from_str::<Value>(&txt).unwrap_or(json!({}))
         });
         let goal_ref = goal_val.as_ref();
