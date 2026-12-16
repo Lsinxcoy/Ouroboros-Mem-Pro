@@ -238,6 +238,9 @@ impl MemoryCore {
         hits = self.mark_conflicts(hits, view_now);
 
         // utility-in-ranking multiplier (HM melt gate)
+        // 开槽门（P0-3，2026-12-16）：插件此前恒 helpful=True（侧车率恒 1.0），
+        // 须待侧车 helpful 率落入 [0.3,0.9] 且样本 ≥200 条目后方可开槽，
+        // 否则乘子是常数放大、无排序信息。
         if self.slot_bool("utility_in_ranking", false) && !self.utility_melted() {
             for h in hits.iter_mut() {
                 let rate = self.utility_helpful_rate(&h.item.id);
