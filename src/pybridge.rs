@@ -1,6 +1,8 @@
 //! PyO3 bridge: MemoryCore exposed to Python with the exact call surface the
 //! Hermes provider plugin uses (write/query/recall/prefetch-adjacent methods,
-//! working_state, utility, reflect/plan, consolidate, stats, list, invalidate).
+//! working_state, utility, reflect/plan, consolidate, stats, list, invalidate),
+//! plus the PORT47 parity surface (B1+: read-only views first — val_items,
+//! dev_items, heldout_items, items_by_split, config_view, decay_profiles).
 //! Errors surface as Python RuntimeError; bridge never panics across FFI.
 
 #[cfg(feature = "python")]
@@ -348,6 +350,43 @@ impl PyMemoryCore {
 
     fn stats(&self, py: Python<'_>) -> PyResult<PyObject> {
         let v = self.core().stats_surf();
+        Ok(to_py_value(py, &v))
+    }
+
+    // ---- PORT47 B1/B2 样板：只读视图六方法（与 Python 契约面对拍） ----
+    fn val_items(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let rows = self.core().val_items_surf();
+        let v = serde_json::to_value(&rows).map_err(|e| py_err(e))?;
+        Ok(to_py_value(py, &v))
+    }
+
+    fn dev_items(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let rows = self.core().dev_items_surf();
+        let v = serde_json::to_value(&rows).map_err(|e| py_err(e))?;
+        Ok(to_py_value(py, &v))
+    }
+
+    fn heldout_items(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let rows = self.core().heldout_items_surf();
+        let v = serde_json::to_value(&rows).map_err(|e| py_err(e))?;
+        Ok(to_py_value(py, &v))
+    }
+
+    fn items_by_split(&self, py: Python<'_>, split: String) -> PyResult<PyObject> {
+        let rows = self.core().items_by_split_surf(&split);
+        let v = serde_json::to_value(&rows).map_err(|e| py_err(e))?;
+        Ok(to_py_value(py, &v))
+    }
+
+    #[getter]
+    fn config_view(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = serde_json::to_value(&self.core().config.map).map_err(|e| py_err(e))?;
+        Ok(to_py_value(py, &v))
+    }
+
+    fn decay_profiles(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let rows = self.core().decay_profiles_surf();
+        let v = Value::Array(rows.iter().map(|s| Value::String(s.clone())).collect());
         Ok(to_py_value(py, &v))
     }
 
