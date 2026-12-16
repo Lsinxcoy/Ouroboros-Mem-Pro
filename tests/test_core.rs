@@ -210,3 +210,27 @@ fn consumed_ids_union_over_all_rows() {
         assert!(got.contains(id), "missing {id}");
     }
 }
+
+#[test]
+fn row_to_json_maps_real_columns() {
+    // P2-5 补锁：row_to_json 不再恒空——schema_links 行 dict(row) 对等。
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mem.db");
+    let core = MemoryCore::open(&db).unwrap();
+    core.store.with_conn(|c| {
+        c.execute(
+            "INSERT INTO schema_links (id, from_item_id, to_item_id, relation, confidence, created_at) VALUES ('L1','M-a','M-b','causes',0.9,1797000000.0)",
+            [])?;
+        Ok(())
+    }).unwrap();
+    let v = core.store.with_conn(|c| {
+        let mut stmt = c.prepare("SELECT * FROM schema_links WHERE id='L1'")?;
+        let mut rows = stmt.query([])?;
+        let r = rows.next()?.unwrap();
+        Ok(ouroboros_mem::store::row_to_json(r))
+    }).unwrap();
+    assert_eq!(v["id"], "L1");
+    assert_eq!(v["from_item_id"], "M-a");
+    assert_eq!(v["relation"], "causes");
+    assert!((v["confidence"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+}

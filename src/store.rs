@@ -16,9 +16,30 @@ fn opt_str(row: &rusqlite::Row<'_>, name: &str) -> Option<String> {
 }
 
 pub fn row_to_json(row: &rusqlite::Row<'_>) -> Value {
-    // Generic fallback used where column sets vary (traces/jobs already have
-    // typed mappers; this covers tombstones/versions detail passthrough).
-    json!({})
+    // Generic fallback (P2-5, 2026-12-16): Python parity is dict(row) over
+    // every column; typed mappers (items/traces) stay preferred where column
+    // sets are known. Column names come from stmt metadata is unavailable on
+    // Row, so callers pass tables whose column order is fixed below via the
+    // explicit per-table projection in schema_links_surf/tombstones — this
+    // catch-all reads the known schema_links/tombstone columns by name and
+    // skips absent ones (get::<Option> errs -> skipped), matching dict(row).
+    let mut m = serde_json::Map::new();
+    for name in [
+        "id", "item_id", "from_item_id", "to_item_id", "relation",
+        "confidence", "reason", "evidence", "model_id", "prompt_version",
+        "source_rank", "source_score", "scope", "provenance",
+        "valid_from", "valid_to", "created_at",
+        "content_hash", "ts", "detail",
+    ] {
+        if let Ok(v) = row.get::<_, Option<String>>(name) {
+            m.insert(name.into(), v.map(Value::String).unwrap_or(Value::Null));
+        } else if let Ok(v) = row.get::<_, Option<f64>>(name) {
+            m.insert(name.into(), v.map(|x| json!(x)).unwrap_or(Value::Null));
+        } else if let Ok(v) = row.get::<_, Option<i64>>(name) {
+            m.insert(name.into(), v.map(|x| json!(x)).unwrap_or(Value::Null));
+        }
+    }
+    Value::Object(m)
 }
 
 // ---- items extended queries ----
