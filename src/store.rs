@@ -578,15 +578,29 @@ pub fn scopes(conn: &Connection) -> Vec<String> {
 }
 
 pub fn consumed_ids(conn: &Connection, query_id: &str) -> std::collections::HashSet<String> {
-    let row = conn.query_row(
-        "SELECT detail FROM audit WHERE action='consume' AND json_extract(detail,'$.query_id')=?1 ORDER BY ts DESC LIMIT 1",
-        params![query_id], |r| r.get::<_, Option<String>>(0),
-    ).optional().ok().flatten().flatten();
-    let Some(detail) = row else { return Default::default() };
-    let v: Value = match serde_json::from_str(&detail) { Ok(v) => v, Err(_) => return Default::default() };
-    v.get("ids").and_then(|x| x.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default()
+    // Union over ALL consume rows for this query_id (2026-12-15): a query can
+    // emit two consume rows (wide query() + narrow strategy); taking only the
+    // latest (ORDER BY ts DESC LIMIT 1) lets the narrow row shadow the wide
+    // one and the delivered set vanishes from the check.
+    let mut out: std::collections::HashSet<String> = Default::default();
+    let mut stmt = match conn.prepare(
+        "SELECT detail FROM audit WHERE action='consume' AND json_extract(detail,'$.query_id')=?1 ORDER BY ts ASC",
+    ) {
+        Ok(s) => s,
+        Err(_) => return out,
+    };
+    let rows = stmt.query(params![query_id]);
+    let Ok(mut rows) = rows else { return out };
+    while let Ok(Some(r)) = rows.next() {
+        let Some(detail) = r.get::<_, Option<String>>(0).ok().flatten() else { continue };
+        let v: Value = match serde_json::from_str(&detail) { Ok(v) => v, Err(_) => continue };
+        if let Some(a) = v.get("ids").and_then(|x| x.as_array()) {
+            for x in a {
+                if let Some(s) = x.as_str() { out.insert(s.to_string()); }
+            }
+        }
+    }
+    out
 }
 
 pub fn audit_since(conn: &Connection, ts: f64) -> Vec<Value> {
