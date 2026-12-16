@@ -10,8 +10,33 @@ Python 写的库可由 Rust 打开读写，Rust 写的库可由 Python 读取检
   jobs、introspection、hybrid/expanded/schema 通道、recall 16 策略、reflection 四探针 +
   plan/execute、蒸馏、intelligence（contracts/entities/extractor/ingest/pages/schema/vector）、
   provider 生命周期适配、REST 分发、MCP 工具分发、eval 基准、OpenAI 兼容适配器（宿主 trait）。
-- 测试：`cargo test` 共 32 通过（`test_core` 10 + `test_full` 11 + 单元 11）。
-- 行数：`src/` 合计约 14,000 行（含 recall/intelligence 子包）。
+- 测试：`cargo test` 共 33 通过（`test_core` 11 + `test_full` 11 + 单元 11）。
+- 行数：`src/` 合计约 15,500 行（含 recall/intelligence 子包）。
+
+## PyO3 桥（Hermes 托管）
+
+`src/pybridge.rs`（feature `python`）把 `MemoryCore` 暴露为 Python 扩展，Hermes 记忆插件
+在进程内直调（零 IPC）。与 Python 版同 SQLite schema，双向互通。
+
+- 桥面：**117 项属性**（116 个与 Python `MemoryCore` 同名的公开方法 + `engine` 属性）。
+  仅有 5 个 Python 公开名未桥，属设计边界：`bind_intelligence`（宿主 trait 对象）、
+  `apply_schema_patches` / `link_schema_units`（需结构化候选体）、
+  `verify_procedure_with_executor`（需宿主执行器 trait）、`wrapper`（装饰器内部 helper）。
+- 契约对拍：Python 仓 `tests/parity_probe.py`（只读 24 方法）、`tests/parity_b4.py`
+  （写变异 7 方法 + 审计行数增量）、`tests/parity_b5.py`（维护/作业/reflect/graph/重载配置）、
+  `tests/parity_c57.py`（C 组 52 方法），均在**同库双副本**上双侧同调逐项比对，全绿。
+- 构建（双解释器各一份 `.pyd`）：
+  ```bash
+  # CPython 3.14（生产 Gateway）
+  PYO3_PYTHON=<py3.14.exe> PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo build --features python --release
+  # CPython 3.11（venv）
+  PYO3_PYTHON=<py3.11.exe> cargo build --features python --release
+  ```
+  产物 `ouroboros_mem.dll` 改名为 `ouroboros_mem_rust.cpXY-win_amd64.pyd`，置于插件
+  `rust_engine/`；仓内 `pybridge_pkg/`（cp311）与 `pybridge_pkg314/`（cp314）留档。
+- 桥层纪律：不用 `expect`/`unwrap`（`7d0b900` 起清零），json 解析失败回退 `None`/`null`。
+- 部署验收：`mv` 旧件 + `cp` 新件绕 Windows 占用 → 核 `md5sum` → 进程模块表命中 →
+  metrics 续行且 `errors.log` 无新增 `PanicException`。
 
 ## 并发模型
 
