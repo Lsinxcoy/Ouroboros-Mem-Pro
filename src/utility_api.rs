@@ -208,7 +208,7 @@ impl MemoryCore {
             let set: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
             let mine: Vec<&String> = selected.iter().filter(|s| set.contains(s.as_str())).collect();
             let mut others: std::collections::HashSet<String> = Default::default();
-            for (oi, oname) in channels.iter().enumerate() {
+            for (oi, _oname) in channels.iter().enumerate() {
                 if oi != ci { for x in &rankings[oi] { others.insert(x.clone()); } }
             }
             let uniq = mine.iter().filter(|s| !others.contains(s.as_str())).count();

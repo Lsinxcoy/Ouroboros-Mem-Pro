@@ -177,7 +177,7 @@ fn record_routes_pub(core: &MemoryCore, channels: &[&str], rankings: &[Vec<Strin
     core.record_routes_pub(channels, rankings, selected)
 }
 
-fn query_opts_from_req(req: &RecallRequest, k: usize, track: bool) -> QueryOpts {
+fn query_opts_from_req(req: &RecallRequest, _k: usize, track: bool) -> QueryOpts {
     let mut q = QueryOpts::default();
     q.filters = req.filters.clone();
     q.levels = req.levels.clone();

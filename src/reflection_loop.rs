@@ -3,7 +3,7 @@
 
 use crate::{MemoryCore, QueryOpts, Source, WriteOpts};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 const STOP: &[&str] = &[
     "the","a","an","is","was","were","are","be","been","being","have","has","had","do","does","did",

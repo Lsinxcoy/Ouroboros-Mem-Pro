@@ -1,6 +1,6 @@
 //! Boundary-sample LLM labeling queue (Python queue.py).
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 
 pub const BOUNDARY_LO: f64 = 0.30;
 pub const BOUNDARY_HI: f64 = 0.70;

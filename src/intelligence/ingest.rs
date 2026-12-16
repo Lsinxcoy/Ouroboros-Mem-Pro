@@ -5,7 +5,7 @@ use super::contracts::{IngestTurn, MemoryCandidate};
 use super::entities::EntityGraph;
 use super::extractor::validate_candidates;
 use super::schema_units;
-use crate::{MemoryCore, QueryOpts, Source, WriteOpts};
+use crate::{MemoryCore, Source, WriteOpts};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Map, Value};
 
@@ -41,7 +41,7 @@ pub fn run_payload(core: &MemoryCore, payload: &Value) -> Value {
         record_run(core, payload, "failed", 0, 0, 0, &json!([{"reason": "extractor-not-bound"}]), &th);
         return json!({"ingest_status": "failed", "written": [], "merged": []});
     }
-    let mut source_map = payload.get("source").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let source_map = payload.get("source").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     let turn = IngestTurn {
         user_text: payload.get("user_text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         assistant_text: payload.get("assistant_text").and_then(|v| v.as_str()).unwrap_or("").to_string(),

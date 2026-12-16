@@ -1,6 +1,6 @@
 //! Schema-unit helpers (Python schema_units.py).
 
-use super::contracts::{MemoryCandidate, Proposition, SchemaUnitView};
+use super::contracts::{MemoryCandidate, SchemaUnitView};
 use serde_json::{json, Map, Value};
 
 pub fn norm_ws(s: &str) -> String {

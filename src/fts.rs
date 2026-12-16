@@ -1,7 +1,7 @@
 //! SQLite FTS5 lexical layer with BM25 fallback (Python fts.py).
 
 use crate::{Item, Hit};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 
 const FTS_DDL: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(

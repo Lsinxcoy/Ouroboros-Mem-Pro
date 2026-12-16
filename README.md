@@ -18,13 +18,16 @@ Python 写的库可由 Rust 打开读写，Rust 写的库可由 Python 读取检
 `src/pybridge.rs`（feature `python`）把 `MemoryCore` 暴露为 Python 扩展，Hermes 记忆插件
 在进程内直调（零 IPC）。与 Python 版同 SQLite schema，双向互通。
 
-- 桥面：**117 项属性**（116 个与 Python `MemoryCore` 同名的公开方法 + `engine` 属性）。
-  仅有 5 个 Python 公开名未桥，属设计边界：`bind_intelligence`（宿主 trait 对象）、
-  `apply_schema_patches` / `link_schema_units`（需结构化候选体）、
-  `verify_procedure_with_executor`（需宿主执行器 trait）、`wrapper`（装饰器内部 helper）。
+- 桥面：**121 项属性**（120 个与 Python `MemoryCore` 同名的公开方法 + `engine` 属性）。
+  仅 `wrapper`（装饰器内部 helper，非 API）未桥。`bind_intelligence`（6 个宿主组件
+  走 PyO3 适配器回调 Python 对象）、`apply_schema_patches` / `link_schema_units`（dict 或
+  dataclass 候选体）、`verify_procedure_with_executor`（Python executor 的
+  snapshot/restore/run → Rust `ProcedureExecutor`）均已桥接。
 - 契约对拍：Python 仓 `tests/parity_probe.py`（只读 24 方法）、`tests/parity_b4.py`
   （写变异 7 方法 + 审计行数增量）、`tests/parity_b5.py`（维护/作业/reflect/graph/重载配置）、
-  `tests/parity_c57.py`（C 组 52 方法），均在**同库双副本**上双侧同调逐项比对，全绿。
+  `tests/parity_c57.py`（C 组 52 方法）、`tests/parity_d4.py`（D 组 4 方法 + 适配器真接线：
+  extractor→ingest_turn、embedder→index_items + NFKC 同哈希）、`tests/parity_hard.py`
+  （purge(hard=True) / forget(dry_run=False)），均在**同库双副本**上双侧同调逐项比对，全绿。
 - 构建（双解释器各一份 `.pyd`）：
   ```bash
   # CPython 3.14（生产 Gateway）
@@ -45,12 +48,20 @@ Python 写的库可由 Rust 打开读写，Rust 写的库可由 Python 读取检
 
 ## 已知边界（与 Python 差异，如实记录）
 
-- `normalize` 为近似实现（无真 NFKC），中文/全半角边界存在差异。
-- Vector index 为精确暴力扫描（Python IVF 近似分支未移植；搜索结果等价、延迟不同）。
+- `normalize` 为真 NFKC（`unicode-normalization` crate，2026-12-16 起；对齐 Python
+  `unicodedata.normalize("NFKC", …)`，content_hash 跨版本一致）。
+- Vector index 为精确暴力扫描（Python 的 IVF 近似分支未移植；`ivf_nprobe` 槽默认 0
+  两侧一致，设为正值时 Python 近似、Rust 仍精确——结果不劣、延迟不同）。
 - `query_hybrid_v2` 的 embed 并发与 lexical 并发在 Rust 串行执行（结果等价）。
 - OpenAI 适配器默认 http 传输走 `TcpStream`；https 需宿主注入 Transport hook。
 - REST 为框架无关分发器（`handle_rest`），未内置 HTTP server；宿主自行监听并转发。
 - utility 侧车文件 `<db>.utility.json` 与 Python 同名同格式。
+- 宿主注入的 `reranker` / `vector_index` 在 Rust 核心路径**未被消费**：`bind_intelligence`
+  可绑定并反映在返回布尔里，但查询/索引仍用内置逻辑（宿主 reranker 不参与重排、
+  `vector_index` 被内置 SQLite 精确索引取代）。`embedder/extractor/schema_linker/
+  schema_updater` 四件已真接线（`parity_d4.py` 验证）。
+- `gate_score` 未建模进 `Item` 结构体；桥面 `get_item` 经直读库补齐该列（键集与
+  Python `_row(SELECT *)` 对齐）。
 
 ## 兼容探针
 

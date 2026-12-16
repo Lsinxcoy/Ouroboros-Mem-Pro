@@ -126,7 +126,7 @@ impl<'a> JobQueue<'a> {
             None => format!("SELECT * FROM jobs ORDER BY created_at DESC LIMIT {limit}"),
         };
         let mut stmt = match self.conn.prepare(&sql) { Ok(s) => s, Err(_) => return Vec::new() };
-        let mut rows = match status {
+        let rows = match status {
             Some(s) => stmt.query(params![s]),
             None => stmt.query([]),
         };

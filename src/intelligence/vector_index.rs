@@ -2,7 +2,7 @@
 //! unit-normalized float32 storage, cosine = dot after normalize.
 
 use super::contracts::VectorHit;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::collections::HashMap;
 
 pub fn pack(vector: &[f64], dim: usize) -> Result<Vec<u8>, String> {

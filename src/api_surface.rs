@@ -5,7 +5,7 @@
 use crate::consolidate::{is_key, summarize, window_chunks};
 use crate::retrieval::relevance_of;
 use crate::{MemoryCore, QueryOpts, Source, WriteOpts};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 
@@ -584,7 +584,7 @@ impl MemoryCore {
                 }
                 let content = op.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let _ = self.invalidate_cascade(&old_id, "deterministic-update", "apply_operations");
-                let mut w = self.write(kind, &content, &src_of(&default_src), &o)?;
+                let w = self.write(kind, &content, &src_of(&default_src), &o)?;
                 r = serde_json::to_value(&w).unwrap_or(json!({}));
             } else if name == "DELETE" {
                 let old_id = op.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1844,7 +1844,7 @@ impl MemoryCore {
         if content.trim().is_empty() {
             return err("content is empty");
         }
-        let now = crate::now_seconds();
+        let _now = crate::now_seconds();
         let _ = self.invalidate(item_id, "update");
         let mut st: Map<String, Value> = old.structured.clone()
             .and_then(|v| v.as_object().cloned())
@@ -1924,7 +1924,7 @@ impl MemoryCore {
         let digest = crate::content_hash(content);
         let row = self.store.with_conn(|c| {
             let mut stmt = c.prepare("SELECT * FROM items WHERE hash=?1")?;
-            let item = stmt.query_row(params![digest], |r| crate::row_to_item_pub(r).map_err(|e| rusqlite::Error::InvalidColumnIndex(0))).optional()?;
+            let item = stmt.query_row(params![digest], |r| crate::row_to_item_pub(r).map_err(|_e| rusqlite::Error::InvalidColumnIndex(0))).optional()?;
             Ok::<Option<crate::Item>, crate::OuroError>(item)
         }).ok().flatten()?;
         if let Some(sc) = scope { if row.scope != sc { return None; } }

@@ -262,7 +262,7 @@ pub fn all_refs(conn: &Connection, as_of: Option<f64>) -> Vec<Value> {
         None => "SELECT from_id, to_id, relation, weight, valid_from, valid_to FROM refs",
     };
     let mut stmt = match conn.prepare(sql) { Ok(s) => s, Err(_) => return Vec::new() };
-    let mut rows = match as_of { Some(t) => stmt.query(params![t]), None => stmt.query([]) };
+    let rows = match as_of { Some(t) => stmt.query(params![t]), None => stmt.query([]) };
     let mut rows = match rows { Ok(r) => r, Err(_) => return Vec::new() };
     let mut out = Vec::new();
     while let Ok(Some(r)) = rows.next() {

@@ -1,6 +1,6 @@
 //! Mechanism effect ledger (Python effects.py).
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde_json::Value;
 
 pub struct EffectLedger<'a> {
@@ -80,7 +80,7 @@ impl<'a> EffectLedger<'a> {
         if name.is_some() { sql.push_str(" WHERE name=?"); }
         sql.push_str(" GROUP BY name, execution_mode ORDER BY name, execution_mode");
         let mut stmt = match self.conn.prepare(&sql) { Ok(s) => s, Err(_) => return Vec::new() };
-        let mut rows = match name {
+        let rows = match name {
             Some(n) => stmt.query(params![n]),
             None => stmt.query([]),
         };

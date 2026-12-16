@@ -1,7 +1,7 @@
 //! Mental-model pages (Python intelligence/pages.py).
 
 use crate::{MemoryCore, Source, WriteOpts};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde_json::{json, Map, Value};
 
 pub const PAGE_TYPES: &[&str] = &["mental_model", "profile", "topic_summary"];

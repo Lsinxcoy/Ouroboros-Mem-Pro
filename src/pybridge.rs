@@ -306,9 +306,19 @@ impl PyMemoryCore {
         Ok(to_py_value(py, &v))
     }
 
-    #[pyo3(signature = (user_text=None, assistant_text=None, session=None, inline=false))]
-    fn ingest_turn(&self, py: Python<'_>, user_text: Option<String>, assistant_text: Option<String>, session: Option<String>, inline: bool) -> PyResult<PyObject> {
-        let v = self.core().ingest_turn(user_text.as_deref(), assistant_text.as_deref(), None, session.as_deref(), inline);
+    #[pyo3(signature = (user_text=None, assistant_text=None, session=None, inline=false, session_id=None, source=None, extractor=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_turn(&self, py: Python<'_>, user_text: Option<String>, assistant_text: Option<String>,
+                   session: Option<String>, inline: bool, session_id: Option<String>,
+                   source: Option<&Bound<'_, PyDict>>, extractor: Option<&Bound<'_, PyAny>>) -> PyResult<PyObject> {
+        // PORT47 D 组：与 Python 参数面齐平（session_id/source/extractor 均可传）。
+        if let Some(ex) = extractor {
+            self.core().bind_intelligence(None, Some(Box::new(PyExtractorAdapter::new(ex))), None, None, None, None);
+        }
+        let sess = session_id.or(session);
+        let src_val: Option<Value> = source.and_then(|d| py_obj_to_value(py, d.as_any()));
+        let v = self.core().ingest_turn(user_text.as_deref(), assistant_text.as_deref(),
+                                         src_val.as_ref(), sess.as_deref(), inline);
         Ok(to_py_value(py, &v))
     }
 
@@ -1275,6 +1285,12 @@ impl PyMemoryCore {
         let _ = content;
         let ids: Option<Vec<String>> = evidence_ids;
         let v = self.core().rebuild_page(&page_type, &topic, ids.as_deref());
+        // PORT47 D 组 parity：Python rebuild_page 对未知 page_type / 空 topic /
+        // 空 evidence_ids 抛 InvalidPayload；Rust 核心返回 {error, id} 字典。
+        // 桥层在此转抛异常，保证调用方契约一致。
+        if let Some(err_msg) = v.get("error").and_then(|e| e.as_str()) {
+            return Err(py_err(err_msg));
+        }
         Ok(to_py_value(py, &v))
     }
 
@@ -1286,7 +1302,468 @@ impl PyMemoryCore {
         Ok(to_py_value(py, &v))
     }
 
+    /// PORT47 D 组：把 Python 宿主对象（embedder/extractor/vector_index/reranker/
+    /// schema_linker/schema_updater）包装成 Rust trait 适配器注入核心槽位。
+    #[pyo3(signature = (embedder=None, extractor=None, vector_index=None, reranker=None, schema_linker=None, schema_updater=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn bind_intelligence(
+        &self, py: Python<'_>,
+        embedder: Option<&Bound<'_, PyAny>>,
+        extractor: Option<&Bound<'_, PyAny>>,
+        vector_index: Option<&Bound<'_, PyAny>>,
+        reranker: Option<&Bound<'_, PyAny>>,
+        schema_linker: Option<&Bound<'_, PyAny>>,
+        schema_updater: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyObject> {
+        use crate::intelligence::{Embedder, Extractor, Reranker, SchemaLinker, SchemaUpdater, VectorIndex};
+        let e: Option<Box<dyn Embedder + Send + Sync>> = embedder
+            .map(|o| Box::new(PyEmbedderAdapter::new(o)) as Box<dyn Embedder + Send + Sync>);
+        let x: Option<Box<dyn Extractor + Send + Sync>> = extractor
+            .map(|o| Box::new(PyExtractorAdapter::new(o)) as Box<dyn Extractor + Send + Sync>);
+        let vi: Option<Box<dyn VectorIndex + Send + Sync>> = vector_index
+            .map(|o| Box::new(PyVectorIndexAdapter::new(o)) as Box<dyn VectorIndex + Send + Sync>);
+        let rr: Option<Box<dyn Reranker + Send + Sync>> = reranker
+            .map(|o| Box::new(PyRerankerAdapter::new(o)) as Box<dyn Reranker + Send + Sync>);
+        let sl: Option<Box<dyn SchemaLinker + Send + Sync>> = schema_linker
+            .map(|o| Box::new(PySchemaLinkerAdapter::new(o)) as Box<dyn SchemaLinker + Send + Sync>);
+        let su: Option<Box<dyn SchemaUpdater + Send + Sync>> = schema_updater
+            .map(|o| Box::new(PySchemaUpdaterAdapter::new(o)) as Box<dyn SchemaUpdater + Send + Sync>);
+        let v = self.core().bind_intelligence(e, x, vi, rr, sl, su);
+        Ok(to_py_value(py, &v))
+    }
+
+    /// PORT47 D 组：宿主提议的 schema 补丁 → 版本后继（dict / dataclass 属性均可）。
+    #[pyo3(signature = (patches, model_id="", prompt_version="", turn_hash=None))]
+    fn apply_schema_patches(&self, py: Python<'_>, patches: &Bound<'_, PyAny>,
+                            model_id: &str, prompt_version: &str,
+                            turn_hash: Option<&str>) -> PyResult<PyObject> {
+        let items = patches.extract::<Vec<PyObject>>().map_err(py_err)?;
+        let cands: Vec<crate::intelligence::SchemaPatchCandidate> = items.iter()
+            .filter_map(|o| py_obj_to_value(py, o.bind(py)).map(|v| patch_candidate_from_value(&v)))
+            .collect();
+        let v = self.core().apply_schema_patches(&cands, model_id, prompt_version, turn_hash);
+        Ok(to_py_value(py, &v))
+    }
+
+    /// PORT47 D 组：校验并落库宿主产出的 schema 链接（dict / dataclass 属性均可）。
+    #[pyo3(signature = (links, model_id="", prompt_version="", turn_hash=None, safe=false))]
+    fn link_schema_units(&self, py: Python<'_>, links: &Bound<'_, PyAny>,
+                         model_id: &str, prompt_version: &str,
+                         turn_hash: Option<&str>, safe: bool) -> PyResult<PyObject> {
+        let items = links.extract::<Vec<PyObject>>().map_err(py_err)?;
+        let cands: Vec<crate::intelligence::SchemaLinkCandidate> = items.iter()
+            .filter_map(|o| py_obj_to_value(py, o.bind(py)).map(|v| link_candidate_from_value(&v)))
+            .collect();
+        let v = self.core().link_schema_units(&cands, model_id, prompt_version, turn_hash, safe);
+        Ok(to_py_value(py, &v))
+    }
+
+    /// PORT47 D 组：Python 宿主执行器（snapshot/restore/run）→ Rust ProcedureExecutor。
+    #[pyo3(signature = (name, executor, cases, parent=None, repeat=2, sealed=true, scope=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_procedure_with_executor(
+        &self, py: Python<'_>, name: &str, executor: &Bound<'_, PyAny>,
+        cases: &Bound<'_, PyAny>, parent: Option<&Bound<'_, PyAny>>,
+        repeat: i64, sealed: bool, scope: Option<&str>,
+    ) -> PyResult<PyObject> {
+        let exec = PyExecutorAdapter::new(executor);
+        let case_items = cases.extract::<Vec<PyObject>>().map_err(py_err)?;
+        let case_vals: Vec<Value> = case_items.iter()
+            .filter_map(|o| py_obj_to_value(py, o.bind(py))).collect();
+        let parent_val: Option<Value> = parent.and_then(|p| py_obj_to_value(py, p));
+        match self.core().verify_procedure_with_executor(
+            name, &exec, &case_vals, parent_val.as_ref(), repeat, sealed, scope) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
     fn close(&self) -> PyResult<()> { Ok(()) }
+}
+
+// ---------------- PORT47 D 组：宿主组件适配器（Python 对象 → Rust trait） ----------------
+
+#[cfg(feature = "python")]
+fn py_obj_to_value(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Option<Value> {
+    // 通用 Python 对象 → JSON Value：先直接 dumps（dict/list），再 dataclass.asdict，再 __dict__。
+    let json_mod = py.import("json").ok()?;
+    let dump = |o: &Bound<'_, PyAny>| -> Option<Value> {
+        let s: String = json_mod.call_method1("dumps", (o,)).ok()?.extract().ok()?;
+        serde_json::from_str::<Value>(&s).ok()
+    };
+    if let Some(v) = dump(obj) { return Some(v); }
+    if let Ok(dc) = py.import("dataclasses") {
+        if let Ok(asd) = dc.call_method1("asdict", (obj,)) {
+            if let Some(v) = dump(&asd) { return Some(v); }
+        }
+    }
+    if let Ok(d) = obj.getattr("__dict__") {
+        if let Some(v) = dump(&d) { return Some(v); }
+    }
+    None
+}
+
+#[cfg(feature = "python")]
+fn json_strs(v: &Value, k: &str) -> Vec<String> {
+    v.get(k).and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "python")]
+fn json_str(v: &Value, k: &str, default: &str) -> String {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or(default).to_string()
+}
+
+#[cfg(feature = "python")]
+fn candidate_from_value(v: &Value) -> crate::intelligence::MemoryCandidate {
+    use crate::intelligence::{EntityCandidate, MemoryCandidate, Proposition, RelationCandidate};
+    let span = |x: &Value| -> Option<(i64, i64)> {
+        let a = x.as_array()?;
+        if a.len() != 2 { return None; }
+        Some((a[0].as_i64()?, a[1].as_i64()?))
+    };
+    let entities = v.get("entities").and_then(|x| x.as_array()).map(|a| a.iter().map(|e| EntityCandidate {
+        name: json_str(e, "name", ""),
+        entity_type: json_str(e, "entity_type", "unknown"),
+        aliases: json_strs(e, "aliases"),
+        span_start: e.get("span_start").and_then(|x| x.as_i64()),
+        span_end: e.get("span_end").and_then(|x| x.as_i64()),
+    }).collect()).unwrap_or_default();
+    let relations = v.get("relations").and_then(|x| x.as_array()).map(|a| a.iter().map(|r| RelationCandidate {
+        from_name: json_str(r, "from_name", ""), to_name: json_str(r, "to_name", ""),
+        relation: json_str(r, "relation", ""),
+        confidence: r.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.5),
+        valid_from: r.get("valid_from").and_then(|x| x.as_f64()),
+        valid_to: r.get("valid_to").and_then(|x| x.as_f64()),
+    }).collect()).unwrap_or_default();
+    let proposition = v.get("proposition").and_then(|p| {
+        if p.is_null() { return None; }
+        Some(Proposition {
+            content: json_str(p, "content", ""),
+            keywords: json_strs(p, "keywords"), tags: json_strs(p, "tags"),
+            predicate: p.get("predicate").and_then(|x| x.as_str()).map(|s| s.to_string()),
+            arguments: json_strs(p, "arguments"),
+            source_span: p.get("source_span").and_then(span),
+        })
+    });
+    MemoryCandidate {
+        kind: json_str(v, "kind", ""), content: json_str(v, "content", ""),
+        evidence: json_str(v, "evidence", ""),
+        confidence: v.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        structured: v.get("structured").and_then(|x| x.as_object()).cloned(),
+        entities, relations,
+        valid_from: v.get("valid_from").and_then(|x| x.as_f64()),
+        valid_to: v.get("valid_to").and_then(|x| x.as_f64()),
+        source_span: v.get("source_span").and_then(span),
+        proposition,
+    }
+}
+
+#[cfg(feature = "python")]
+fn link_candidate_from_value(v: &Value) -> crate::intelligence::SchemaLinkCandidate {
+    crate::intelligence::SchemaLinkCandidate {
+        from_id: json_str(v, "from_id", ""), to_id: json_str(v, "to_id", ""),
+        relation: json_str(v, "relation", "schema_link"),
+        confidence: v.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.7),
+        reason: json_str(v, "reason", ""), evidence: json_str(v, "evidence", ""),
+        source_rank: v.get("source_rank").and_then(|x| x.as_i64()),
+        source_score: v.get("source_score").and_then(|x| x.as_f64()),
+    }
+}
+
+#[cfg(feature = "python")]
+fn patch_candidate_from_value(v: &Value) -> crate::intelligence::SchemaPatchCandidate {
+    crate::intelligence::SchemaPatchCandidate {
+        target_id: json_str(v, "target_id", ""), content: json_str(v, "content", ""),
+        keywords: json_strs(v, "keywords"), tags: json_strs(v, "tags"),
+        action: json_str(v, "action", "update"),
+        confidence: v.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.7),
+        reason: json_str(v, "reason", ""),
+        source_rank: v.get("source_rank").and_then(|x| x.as_i64()),
+        source_score: v.get("source_score").and_then(|x| x.as_f64()),
+    }
+}
+
+#[cfg(feature = "python")]
+fn views_to_py(py: Python<'_>, views: &[crate::intelligence::SchemaUnitView]) -> Vec<PyObject> {
+    let Ok(types) = py.import("types") else { return Vec::new() };
+    let Ok(ns_cls) = types.getattr("SimpleNamespace") else { return Vec::new() };
+    let mut out = Vec::new();
+    for v in views {
+        let kw = pyo3::types::PyDict::new(py);
+        let _ = kw.set_item("item_id", &v.item_id);
+        let _ = kw.set_item("content", &v.content);
+        let _ = kw.set_item("keywords", v.keywords.clone());
+        let _ = kw.set_item("tags", v.tags.clone());
+        let _ = kw.set_item("predicate", v.predicate.clone());
+        let _ = kw.set_item("arguments", v.arguments.clone());
+        let _ = kw.set_item("source_item_ids", v.source_item_ids.clone());
+        let _ = kw.set_item("scope", &v.scope);
+        let _ = kw.set_item("tainted", v.tainted);
+        if let Ok(o) = ns_cls.call((), Some(&kw)) { out.push(o.unbind()); }
+    }
+    out
+}
+
+#[cfg(feature = "python")]
+struct PyEmbedderAdapter {
+    obj: Py<PyAny>,
+    spec: crate::intelligence::EmbeddingSpec,
+}
+#[cfg(feature = "python")]
+impl PyEmbedderAdapter {
+    fn new(obj: &Bound<'_, PyAny>) -> Self {
+        let spec = obj.getattr("spec").ok();
+        let model_id = spec.as_ref().and_then(|s| s.getattr("model_id").ok())
+            .and_then(|v| v.extract::<String>().ok()).unwrap_or_default();
+        let dim = spec.as_ref().and_then(|s| s.getattr("dim").ok())
+            .and_then(|v| v.extract::<usize>().ok()).unwrap_or(0);
+        let normalize = spec.as_ref().and_then(|s| s.getattr("normalize").ok())
+            .and_then(|v| v.extract::<bool>().ok()).unwrap_or(true);
+        Self { obj: obj.clone().unbind(), spec: crate::intelligence::EmbeddingSpec { model_id, dim, normalize } }
+    }
+}
+#[cfg(feature = "python")]
+impl crate::intelligence::Embedder for PyEmbedderAdapter {
+    fn spec(&self) -> &crate::intelligence::EmbeddingSpec { &self.spec }
+    fn embed(&self, texts: &[String]) -> Vec<Vec<f64>> {
+        Python::with_gil(|py| {
+            let obj = self.obj.bind(py);
+            match obj.call_method1("embed", (texts.to_vec(),)) {
+                Ok(res) => res.extract::<Vec<Vec<f64>>>().unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        })
+    }
+}
+
+#[cfg(feature = "python")]
+struct PyExtractorAdapter { obj: Py<PyAny>, model_id: String, prompt_version: String }
+#[cfg(feature = "python")]
+impl PyExtractorAdapter {
+    fn new(obj: &Bound<'_, PyAny>) -> Self {
+        let model_id = obj.getattr("model_id").ok()
+            .and_then(|v| v.extract::<String>().ok()).unwrap_or_default();
+        let prompt_version = obj.getattr("prompt_version").ok()
+            .and_then(|v| v.extract::<String>().ok()).unwrap_or_default();
+        Self { obj: obj.clone().unbind(), model_id, prompt_version }
+    }
+}
+#[cfg(feature = "python")]
+impl crate::intelligence::Extractor for PyExtractorAdapter {
+    fn model_id(&self) -> &str { &self.model_id }
+    fn prompt_version(&self) -> &str { &self.prompt_version }
+    fn extract(&self, turn: &crate::intelligence::IngestTurn) -> Vec<crate::intelligence::MemoryCandidate> {
+        Python::with_gil(|py| {
+            let Ok(types) = py.import("types") else { return Vec::new() };
+            let Ok(ns_cls) = types.getattr("SimpleNamespace") else { return Vec::new() };
+            let kw = pyo3::types::PyDict::new(py);
+            let _ = kw.set_item("user_text", &turn.user_text);
+            let _ = kw.set_item("assistant_text", &turn.assistant_text);
+            let _ = kw.set_item("ts", turn.ts);
+            let _ = kw.set_item("session", turn.session.clone());
+            let _ = kw.set_item("source", to_py_value(py, &Value::Object(turn.source.clone())));
+            let Ok(turn_obj) = ns_cls.call((), Some(&kw)) else { return Vec::new() };
+            let obj = self.obj.bind(py);
+            let Ok(res) = obj.call_method1("extract", (turn_obj,)) else { return Vec::new() };
+            let items = res.extract::<Vec<PyObject>>().unwrap_or_default();
+            items.iter().filter_map(|o| py_obj_to_value(py, o.bind(py)).map(|v| candidate_from_value(&v))).collect()
+        })
+    }
+}
+
+#[cfg(feature = "python")]
+struct PySchemaLinkerAdapter { obj: Py<PyAny>, model_id: String, prompt_version: String }
+#[cfg(feature = "python")]
+impl PySchemaLinkerAdapter {
+    fn new(obj: &Bound<'_, PyAny>) -> Self {
+        let model_id = obj.getattr("model_id").ok()
+            .and_then(|v| v.extract::<String>().ok()).unwrap_or_default();
+        let prompt_version = obj.getattr("prompt_version").ok()
+            .and_then(|v| v.extract::<String>().ok()).unwrap_or_default();
+        Self { obj: obj.clone().unbind(), model_id, prompt_version }
+    }
+}
+#[cfg(feature = "python")]
+impl crate::intelligence::SchemaLinker for PySchemaLinkerAdapter {
+    fn model_id(&self) -> &str { &self.model_id }
+    fn prompt_version(&self) -> &str { &self.prompt_version }
+    fn link(&self, units: &[crate::intelligence::SchemaUnitView],
+            candidates: &[crate::intelligence::SchemaUnitView]) -> Vec<crate::intelligence::SchemaLinkCandidate> {
+        Python::with_gil(|py| {
+            let u = views_to_py(py, units);
+            let c = views_to_py(py, candidates);
+            let obj = self.obj.bind(py);
+            let Ok(res) = obj.call_method1("link", (u, c)) else { return Vec::new() };
+            let items = res.extract::<Vec<PyObject>>().unwrap_or_default();
+            items.iter().filter_map(|o| py_obj_to_value(py, o.bind(py)).map(|v| link_candidate_from_value(&v))).collect()
+        })
+    }
+}
+
+#[cfg(feature = "python")]
+struct PySchemaUpdaterAdapter { obj: Py<PyAny>, model_id: String, prompt_version: String }
+#[cfg(feature = "python")]
+impl PySchemaUpdaterAdapter {
+    fn new(obj: &Bound<'_, PyAny>) -> Self {
+        let model_id = obj.getattr("model_id").ok()
+            .and_then(|v| v.extract::<String>().ok()).unwrap_or_default();
+        let prompt_version = obj.getattr("prompt_version").ok()
+            .and_then(|v| v.extract::<String>().ok()).unwrap_or_default();
+        Self { obj: obj.clone().unbind(), model_id, prompt_version }
+    }
+}
+#[cfg(feature = "python")]
+impl crate::intelligence::SchemaUpdater for PySchemaUpdaterAdapter {
+    fn model_id(&self) -> &str { &self.model_id }
+    fn prompt_version(&self) -> &str { &self.prompt_version }
+    fn update(&self, units: &[crate::intelligence::SchemaUnitView],
+              candidates: &[crate::intelligence::SchemaUnitView]) -> Vec<crate::intelligence::SchemaPatchCandidate> {
+        Python::with_gil(|py| {
+            let u = views_to_py(py, units);
+            let c = views_to_py(py, candidates);
+            let obj = self.obj.bind(py);
+            let Ok(res) = obj.call_method1("update", (u, c)) else { return Vec::new() };
+            let items = res.extract::<Vec<PyObject>>().unwrap_or_default();
+            items.iter().filter_map(|o| py_obj_to_value(py, o.bind(py)).map(|v| patch_candidate_from_value(&v))).collect()
+        })
+    }
+}
+
+#[cfg(feature = "python")]
+struct PyVectorIndexAdapter { obj: Py<PyAny> }
+#[cfg(feature = "python")]
+impl PyVectorIndexAdapter {
+    fn new(obj: &Bound<'_, PyAny>) -> Self { Self { obj: obj.clone().unbind() } }
+}
+#[cfg(feature = "python")]
+impl crate::intelligence::VectorIndex for PyVectorIndexAdapter {
+    fn upsert(&self, item_id: &str, vector: &[f64], model_id: &str, content_hash: &str, ts: f64) {
+        Python::with_gil(|py| {
+            let obj = self.obj.bind(py);
+            let kw = pyo3::types::PyDict::new(py);
+            let _ = kw.set_item("model_id", model_id);
+            let _ = kw.set_item("content_hash", content_hash);
+            let _ = kw.set_item("ts", ts);
+            let _ = obj.call_method("upsert", (item_id, vector.to_vec()), Some(&kw));
+        });
+    }
+    fn remove(&self, item_id: &str) {
+        Python::with_gil(|py| {
+            let _ = self.obj.bind(py).call_method1("remove", (item_id,));
+        });
+    }
+    fn search(&self, vector: &[f64], k: usize, model_id: &str,
+              allowed: Option<&[String]>) -> Vec<crate::intelligence::VectorHit> {
+        Python::with_gil(|py| {
+            let obj = self.obj.bind(py);
+            let kw = pyo3::types::PyDict::new(py);
+            let _ = kw.set_item("k", k);
+            let _ = kw.set_item("model_id", model_id);
+            let _ = kw.set_item("allowed_item_ids", allowed.map(|a| a.to_vec()));
+            let Ok(res) = obj.call_method("search", (vector.to_vec(),), Some(&kw)) else { return Vec::new() };
+            let items = res.extract::<Vec<PyObject>>().unwrap_or_default();
+            items.iter().filter_map(|o| {
+                let v = py_obj_to_value(py, o.bind(py))?;
+                Some(crate::intelligence::VectorHit {
+                    item_id: json_str(&v, "item_id", ""),
+                    score: v.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    model_id: json_str(&v, "model_id", ""),
+                })
+            }).collect()
+        })
+    }
+    fn rebuild(&self, items: &[(String, String, String)]) {
+        Python::with_gil(|py| {
+            let obj = self.obj.bind(py);
+            let list: Vec<(String, String, String)> = items.to_vec();
+            let _ = obj.call_method1("rebuild", (list,));
+        });
+    }
+}
+
+#[cfg(feature = "python")]
+struct PyRerankerAdapter { obj: Py<PyAny> }
+#[cfg(feature = "python")]
+impl PyRerankerAdapter {
+    fn new(obj: &Bound<'_, PyAny>) -> Self { Self { obj: obj.clone().unbind() } }
+}
+#[cfg(feature = "python")]
+impl crate::intelligence::Reranker for PyRerankerAdapter {
+    fn rerank(&self, query: &str, hits: &[crate::Hit], k: usize) -> Vec<crate::Hit> {
+        Python::with_gil(|py| {
+            let obj = self.obj.bind(py);
+            let py_hits: Vec<PyObject> = hits.iter().map(|h| {
+                let v = json!({
+                    "item": serde_json::to_value(&h.item).unwrap_or_else(|_| json!({})),
+                    "score": h.score,
+                    "breakdown": Value::Object(h.breakdown.clone()),
+                });
+                to_py_value(py, &v)
+            }).collect();
+            let kw = pyo3::types::PyDict::new(py);
+            let _ = kw.set_item("k", k);
+            let Ok(res) = obj.call_method("rerank", (query, py_hits), Some(&kw)) else { return hits.to_vec() };
+            let items = res.extract::<Vec<PyObject>>().unwrap_or_default();
+            let out: Vec<crate::Hit> = items.iter().filter_map(|o| {
+                let v = py_obj_to_value(py, o.bind(py))?;
+                let item: crate::Item = serde_json::from_value(v.get("item")?.clone()).ok()?;
+                Some(crate::Hit {
+                    item,
+                    score: v.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    breakdown: v.get("breakdown").and_then(|b| b.as_object()).cloned().unwrap_or_default(),
+                })
+            }).collect();
+            if out.is_empty() { hits.to_vec() } else { out }
+        })
+    }
+}
+
+#[cfg(feature = "python")]
+struct PyExecutorAdapter { obj: Py<PyAny>, tokens: std::sync::Mutex<Vec<Py<PyAny>>> }
+#[cfg(feature = "python")]
+impl PyExecutorAdapter {
+    fn new(obj: &Bound<'_, PyAny>) -> Self {
+        Self { obj: obj.clone().unbind(), tokens: std::sync::Mutex::new(Vec::new()) }
+    }
+}
+#[cfg(feature = "python")]
+impl crate::procedure_executor::ProcedureExecutor for PyExecutorAdapter {
+    fn snapshot(&self) -> String {
+        Python::with_gil(|py| {
+            match self.obj.bind(py).call_method0("snapshot") {
+                Ok(tok) => {
+                    let mut t = self.tokens.lock().unwrap();
+                    t.push(tok.unbind());
+                    format!("tok{}", t.len() - 1)
+                }
+                Err(_) => "tok-none".to_string(),
+            }
+        })
+    }
+    fn restore(&self, token: &str) {
+        Python::with_gil(|py| {
+            let Some(idx) = token.strip_prefix("tok").and_then(|s| s.parse::<usize>().ok()) else { return };
+            let tok = { self.tokens.lock().unwrap().get(idx).map(|t| t.clone_ref(py)) };
+            if let Some(tok) = tok {
+                let _ = self.obj.bind(py).call_method1("restore", (tok,));
+            }
+        })
+    }
+    fn run(&self, procedure: &Value, case: &Value, apply: bool) -> Value {
+        Python::with_gil(|py| {
+            let p = to_py_value(py, procedure);
+            let c = to_py_value(py, case);
+            let kw = pyo3::types::PyDict::new(py);
+            let _ = kw.set_item("apply", apply);
+            let obj = self.obj.bind(py);
+            match obj.call_method("run", (p, c), Some(&kw)) {
+                Ok(res) => py_obj_to_value(py, &res).unwrap_or_else(|| json!({})),
+                Err(_) => json!({}),
+            }
+        })
+    }
 }
 
 #[cfg(feature = "python")]

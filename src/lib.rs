@@ -95,14 +95,17 @@ pub const EDGE_W_CAP: f64 = 4.0;
 // ---------------------------------------------------------------------------
 // hash / normalize (mirrors Python hash.py: NFKC + whitespace collapse + lower)
 //
-// Rust std has no Unicode normalization. We approximate NFKC by keeping the
-// string as-is for the overwhelmingly common ASCII/CJK cases and applying the
-// same whitespace/lower rules. Python's content_hash uses real NFKC; hashes
-// for exotic compatibility characters may differ. Documented limitation.
+// 2026-12-16：改为真 NFKC（unicode-normalization crate），与 Python
+// unicodedata.normalize("NFKC", …) 逐字对齐；此前仅近似（无 NFKC）。
 pub fn normalize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    // Parity with Python hash.normalize: unicodedata.normalize("NFKC", text) →
+    // 折叠空白 → strip → lower。NFKC 是「跨版本 content_hash 一致」的前提
+    // （全角 ＡＢＣ / ① / ﬁ 等兼容字符在 Python 侧会先被 NFKC 折叠）。
+    use unicode_normalization::UnicodeNormalization;
+    let folded: String = text.nfkc().collect();
+    let mut out = String::with_capacity(folded.len());
     let mut last_ws = true; // trims leading whitespace
-    for ch in text.chars() {
+    for ch in folded.chars() {
         if ch.is_whitespace() {
             if !last_ws {
                 out.push(' ');
@@ -473,7 +476,7 @@ fn classify_memory_type(kind: &str, node_type: &str, content: &str, structured: 
     let mut text = content.to_string();
     if let Some(tags) = structured.get("tags") {
         match tags {
-            Value::String(s) => text.push(' '),
+            Value::String(_s) => text.push(' '),
             Value::Array(arr) => {
                 for t in arr {
                     if let Some(s) = t.as_str() {
@@ -1760,7 +1763,7 @@ impl MemoryCore {
                     }
                 }
             }
-            let conflicted = !contradict_ids.is_empty()
+            let _conflicted = !contradict_ids.is_empty()
                 && (polarity_val == -1 || slot_val.is_some());
             // Python: conflicted = bool(contradict_ids); for slot path also
             // requires polarity -1 for the "conflicted" status, but slot
@@ -2071,7 +2074,7 @@ impl MemoryCore {
         self.store.with_conn(|c| {
             let marks: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
             let ph = marks.join(",");
-            let mut sql = format!(
+            let sql = format!(
                 "UPDATE refs SET weight = min(?1, (1.0 - ?2) * weight + ?3) WHERE from_id IN ({ph}) AND to_id IN ({ph})"
             );
             let mut params_vec: Vec<Value> = vec![
@@ -2515,7 +2518,7 @@ impl MemoryCore {
             route_stats: Option<String>,
         }
         let rows: Vec<R> = self.store.with_conn(|c| {
-            let mut stmt = if let Some(since_ts) = since {
+            let _stmt = if let Some(since_ts) = since {
                 let mut st = c.prepare(
                     "SELECT mode, policy_id, k, selected_ids, used_ids, effect_status, route_stats
                      FROM recall_events WHERE ts >= ?1 ORDER BY ts DESC LIMIT ?2",

@@ -3,9 +3,9 @@
 //! Host-injected traits; core never calls network.
 
 use crate::{MemoryCore, Source, WriteOpts};
-use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use rusqlite::params;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 pub mod contracts;
