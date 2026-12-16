@@ -187,3 +187,26 @@ fn old_db_migration_idempotent() {
     }).unwrap();
     assert!(v.is_none());
 }
+
+#[test]
+fn consumed_ids_union_over_all_rows() {
+    // P1-2 补锁（2026-12-16）：同 query_id 双 consume 行（宽+窄）须并集；
+    // 旧 LIMIT 1 实现让窄行盖宽行、回填永失败。
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mem.db");
+    let core = MemoryCore::open(&db).unwrap();
+    core.store.with_conn(|c| {
+        c.execute(
+            "INSERT INTO audit (ts, action, target, detail) VALUES (1797000000.0, 'consume', NULL, ?1)",
+            rusqlite::params![r#"{"query_id":"Q-U1","ids":["M-a","M-b","M-c"]}"#])?;
+        c.execute(
+            "INSERT INTO audit (ts, action, target, detail) VALUES (1797000060.0, 'consume', NULL, ?1)",
+            rusqlite::params![r#"{"query_id":"Q-U1","ids":["M-d","M-e"]}"#])?;
+        Ok(())
+    }).unwrap();
+    let got = core.store.with_conn(|c| Ok(ouroboros_mem::store::consumed_ids(c, "Q-U1"))).unwrap();
+    assert_eq!(got.len(), 5);
+    for id in ["M-a", "M-b", "M-c", "M-d", "M-e"] {
+        assert!(got.contains(id), "missing {id}");
+    }
+}
