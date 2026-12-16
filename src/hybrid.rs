@@ -324,6 +324,10 @@ impl MemoryCore {
         // vector channel (fail-open)
         let qvec = {
             let g = self.intel.embedder.lock().unwrap();
+            // embed 失败走空向量降级（P1-4）：此处不记 mechanism_effect——
+            // 与批量索引路径（intelligence/mod.rs:361）口径不同：在线查询的
+            // 降级是常态而非机制异常，记账会污染 effect 统计；批量索引的
+            // 尺寸/维度异常是配置错误，仍记 exception。
             g.as_ref().map(|e| e.embed(&[q.to_string()]).into_iter().next().unwrap_or_default()).unwrap_or_default()
         };
         if !qvec.is_empty() {

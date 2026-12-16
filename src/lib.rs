@@ -2549,6 +2549,9 @@ impl MemoryCore {
         }
         let by_mode = agg_to_json(&by_mode_agg);
         let by_policy = agg_to_json(&by_policy_agg);
+        // unlabeled 并排报告（P1-1，2026-12-16）：NULL 存量不可回填是设计口径
+        // （无 consume 审计即无交付证据），分母须诚实——labeled 商之外报总量。
+        let unlabeled: i64 = rows.iter().filter(|r| r.effect_status.is_none()).count() as i64;
 
         let mut top_mode: Option<String> = None;
         let mut best: Option<f64> = None;
@@ -2568,6 +2571,7 @@ impl MemoryCore {
         Ok(json!({
             "status": "ok",
             "n_rows": rows.len(),
+            "unlabeled": unlabeled,
             "unparsed": unparsed,
             "by_mode": by_mode,
             "by_policy": by_policy,
