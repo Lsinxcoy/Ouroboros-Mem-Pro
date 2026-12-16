@@ -1021,8 +1021,15 @@ impl MemoryCore {
     }
 
     pub fn maintenance_plan_surf(&self, scope: Option<&str>) -> Vec<Value> {
-        let items: Vec<crate::Item> = self.all_items_full(false).into_iter()
-            .filter(|it| it.tier != "archived")
+        // PORT47 B5 parity：Python maintenance_plan 的条目源是
+        // all_items(include_metric=True, exclude_archived=True, include_invalid=False)
+        // —— 含 metric、排除 archived 且排除 valid_to 已过的失效条目。
+        // 旧 Rust 用 all_items_full(false)（排除 metric、含失效条目），
+        // 致计划条数与 Py 差 4（metric 2 + invalid 2）。
+        let items: Vec<crate::Item> = self.store.with_conn(|c| {
+            crate::store::all_items_filtered(c, true, true, None, false, None)
+                .map_err(|e| bail(e))
+        }).unwrap_or_default().into_iter()
             .filter(|it| scope.map(|s| it.scope == s).unwrap_or(true))
             .collect();
         let effects = self.store.with_conn(|c| {
@@ -1034,9 +1041,15 @@ impl MemoryCore {
             let eff = self.store.with_conn(|c| {
                 Ok(c.query_row("SELECT COUNT(*) FROM mechanism_effects WHERE pair_id=?1", params![it.id], |r| r.get::<_, i64>(0)).unwrap_or(0))
             }).unwrap_or(0);
-            let slot_count = self.store.with_conn(|c| {
-                Ok(c.query_row("SELECT COUNT(*) FROM items WHERE slot=?1", params![it.slot.clone().unwrap_or_default()], |r| r.get::<_, i64>(0)).unwrap_or(0))
-            }).unwrap_or(0);
+            // PORT47 B5 parity: Python slot_count = len(by_slot(slot, include_invalid=True))
+            // —— 空 slot 时为 0（不查库）；Rust 旧版对空 slot 查 COUNT(slot='') 会把
+            // 无槽条目误算为同槽，致 unique 签名偏宽、KEEP 计数多 4。
+            let slot_count = match it.slot.as_deref() {
+                Some(s) if !s.trim().is_empty() => self.store.with_conn(|c| {
+                    Ok(c.query_row("SELECT COUNT(*) FROM items WHERE slot=?1", params![s], |r| r.get::<_, i64>(0)).unwrap_or(0))
+                }).unwrap_or(0),
+                _ => 0,
+            };
             let unique = crate::lifecycle::is_unique_signature(it, slot_count as usize);
             let is_self = crate::lifecycle::is_self_item(it);
             let age_days = (crate::now_seconds() - it.created_at) / 86400.0;
@@ -1045,6 +1058,7 @@ impl MemoryCore {
             d.insert("item_id".into(), json!(it.id));
             d.insert("action".into(), decision.get("action").cloned().unwrap_or(Value::Null));
             d.insert("reasons".into(), decision.get("reasons").cloned().unwrap_or(Value::Null));
+            d.insert("age_days".into(), json!((age_days * 1000.0).round() / 1000.0));
             Value::Object(d)
         }).collect()
     }
@@ -1620,9 +1634,17 @@ impl MemoryCore {
     }
 
     pub fn reflect_surf(&self, trigger: &str, context: &Value, episode: Option<&str>) -> Value {
+        // PORT47 B5 parity：未知 trigger 必须明确报错（Python raise InvalidPayload），
+        // 不得静默生成文本。合法 trigger 走四模板（episode_end/consecutive_failures/
+        // memory_conflict/network_synthesis），缺参时模板块以字面占位（Python str.format
+        // 缺参亦报错 —— 此处缺参回落字面，与下层 write 失败同口径返回 error 形状）。
+        const TRIGGERS: &[&str] = &["episode_end", "consecutive_failures", "memory_conflict", "network_synthesis"];
         let ep = episode.map(|s| s.to_string()).unwrap_or_else(|| {
             context.get("episode").and_then(|v| v.as_str()).unwrap_or("default").to_string()
         });
+        if !TRIGGERS.contains(&trigger) {
+            return json!({"status": "error", "error": format!("invalid payload: unknown trigger: {trigger}"), "id": Value::Null, "parents": [], "episode": ep});
+        }
         let findings = context.get("findings").and_then(|v| v.as_str()).unwrap_or("");
         let n = context.get("n").and_then(|v| v.as_i64()).unwrap_or(0);
         let budget = 5i64;
@@ -1630,7 +1652,12 @@ impl MemoryCore {
         if count >= budget {
             return json!({"status": "budget_exceeded", "id": Value::Null, "parents": [], "episode": ep});
         }
-        let text = format!("反思（{}）：{}（n={}）", trigger, findings.lines().next().unwrap_or(""), n);
+        let text = match trigger {
+            "episode_end" => format!("第 {ep} 轮结束：完成 {}，未完成 {}", context.get("done").and_then(|v| v.as_str()).unwrap_or(""), context.get("todo").and_then(|v| v.as_str()).unwrap_or("")),
+            "consecutive_failures" => format!("连续 {n} 次失败：{}，下一步应 {}", context.get("cause").and_then(|v| v.as_str()).unwrap_or(""), context.get("next").and_then(|v| v.as_str()).unwrap_or("")),
+            "memory_conflict" => format!("记忆冲突：{} 与 {} 矛盾，暂按 {} 处理", context.get("a").and_then(|v| v.as_str()).unwrap_or(""), context.get("b").and_then(|v| v.as_str()).unwrap_or(""), context.get("prefer").and_then(|v| v.as_str()).unwrap_or("")),
+            _ => format!("跨网反思[{}]：{}（证据 {n} 条）", context.get("query").and_then(|v| v.as_str()).unwrap_or(""), findings),
+        };
         let ev: Vec<String> = context.get("evidence_ids").and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
         let mut src = Source::new("reflection", 0.8);

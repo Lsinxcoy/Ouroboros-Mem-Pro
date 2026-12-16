@@ -1144,6 +1144,8 @@ pub struct MemoryCore {
     pub config: Config,
     trust_threshold: f64,
     slots_read: Mutex<HashSet<String>>,
+    /// PORT47 B5：reload_config 覆写层（None=未重载；Some=整表替换语义）。
+    pub config_overlay: Mutex<Option<std::collections::BTreeMap<String, Value>>>,
     pub pending_reflect: Mutex<std::collections::BTreeMap<String, (f64, Vec<String>)>>,
     pub util_pending: Mutex<i64>,
     pub route_stats: Mutex<Value>,
@@ -1161,6 +1163,7 @@ impl MemoryCore {
             config,
             trust_threshold,
             slots_read: Mutex::new(HashSet::new()),
+            config_overlay: Mutex::new(None),
             pending_reflect: Mutex::new(std::collections::BTreeMap::new()),
             util_pending: Mutex::new(0),
             route_stats: Mutex::new(json!({"calls": 0, "channels": {}, "last": Value::Null})),
@@ -1170,15 +1173,40 @@ impl MemoryCore {
 
     fn slot_bool(&self, key: &str, default: bool) -> bool {
         self.slots_read.lock().unwrap().insert(key.to_string());
+        if let Some(ov) = self.config_overlay.lock().unwrap().as_ref() {
+            return ov.get(key).and_then(|v| v.as_bool()).unwrap_or(default);
+        }
         self.config.get_bool(key, default)
     }
     fn slot_f64(&self, key: &str, default: f64) -> f64 {
         self.slots_read.lock().unwrap().insert(key.to_string());
+        if let Some(ov) = self.config_overlay.lock().unwrap().as_ref() {
+            return ov.get(key).and_then(|v| v.as_f64()).unwrap_or(default);
+        }
         self.config.get_f64(key, default)
     }
     pub fn slot_i64(&self, key: &str, default: i64) -> i64 {
         self.slots_read.lock().unwrap().insert(key.to_string());
+        if let Some(ov) = self.config_overlay.lock().unwrap().as_ref() {
+            return ov.get(key).and_then(|v| v.as_i64()).unwrap_or(default);
+        }
         self.config.map.get(key).and_then(|v| v.as_i64()).unwrap_or(default)
+    }
+
+    /// PORT47 B5 决策：`reload_config` 桥接核心实现。
+    /// Python 语义：`json.loads(line)` 得 dict 后整体替换 `_config`。
+    /// Rust 核心 config 为不可变值 —— 本方法以 slots 覆写层实现等价语义：
+    /// 解析失败/非 dict 返回 false；成功后后续 slot_* 读取命中新值。
+    /// 覆写层存于 `config_overlay` Mutex（与 slots_read 同构，桥后新增）。
+    pub fn reload_config_impl(&self, line: &str) -> bool {
+        let v: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let Value::Object(m) = v else { return false };
+        let mut ov = self.config_overlay.lock().unwrap();
+        *ov = Some(m.into_iter().collect());
+        true
     }
     pub fn slot_peek_f64(&self, key: &str, default: f64) -> f64 {
         self.config.get_f64(key, default)

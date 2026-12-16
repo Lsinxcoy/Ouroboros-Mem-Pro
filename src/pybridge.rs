@@ -634,9 +634,77 @@ impl PyMemoryCore {
         }
     }
 
+    // ---- PORT47 B5：维护/作业族 + reload_config（Config 可变槽，决策见方案） ----
+    #[pyo3(signature = (dry_run=true, scope=None, purge=false))]
+    fn maintain(&self, py: Python<'_>, dry_run: bool, scope: Option<String>, purge: bool) -> PyResult<PyObject> {
+        let v = self.core().maintain_surf(dry_run, scope.as_deref(), purge);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (session=""))]
+    fn consolidate_episodic(&self, py: Python<'_>, session: &str) -> PyResult<PyObject> {
+        let v = self.core().consolidate_episodic_surf(session);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (window=200, dry_run=true, min_cluster=3))]
+    fn dream(&self, py: Python<'_>, window: usize, dry_run: bool, min_cluster: usize) -> PyResult<PyObject> {
+        match self.core().dream_surf(window, dry_run, min_cluster) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    fn jobs_enqueue(&self, py: Python<'_>, kind: String, payload: Option<&Bound<'_, PyAny>>) -> PyResult<PyObject> {
+        let pv: Option<Value> = payload.and_then(|item| {
+            let py2 = py;
+            let json_mod = py2.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (item,)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Value>(&s).ok()
+        });
+        let v = self.core().jobs_enqueue_surf(&kind, pv.as_ref());
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (budget_ms=50, max_jobs=8))]
+    fn jobs_pump(&self, py: Python<'_>, budget_ms: i64, max_jobs: usize) -> PyResult<PyObject> {
+        let v = self.core().jobs_pump_surf(budget_ms, max_jobs);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (trigger, context=None, episode=None))]
+    fn reflect(&self, py: Python<'_>, trigger: String, context: Option<&Bound<'_, PyAny>>, episode: Option<String>) -> PyResult<PyObject> {
+        // PORT47 B5 parity：未知 trigger 在桥层直接抛 RuntimeError（对齐 Python
+        // InvalidPayload 的调用方契约：reflect_network 四探针走独立方法不受影响）。
+        const TRIGGERS: &[&str] = &["episode_end", "consecutive_failures", "memory_conflict", "network_synthesis"];
+        if !TRIGGERS.contains(&trigger.as_str()) {
+            return Err(py_err(format!("invalid payload: unknown trigger: {trigger}")));
+        }
+        let ctx: Value = context.and_then(|item| {
+            let py2 = py;
+            let json_mod = py2.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (item,)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Value>(&s).ok()
+        }).unwrap_or_else(|| json!({}));
+        let v = self.core().reflect_surf(&trigger, &ctx, episode.as_deref());
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (as_of=None))]
+    fn graph(&self, py: Python<'_>, as_of: Option<f64>) -> PyResult<PyObject> {
+        let v = self.core().graph_surf(as_of);
+        Ok(to_py_value(py, &v))
+    }
+
+    fn reload_config(&self, line: String) -> bool {
+        match serde_json::from_str::<Value>(&line) {
+            Ok(Value::Object(_)) => self.core().reload_config_impl(&line),
+            _ => false,
+        }
+    }
+
     #[pyo3(signature = (item, now=None))]
     fn retention_of(&self, py: Python<'_>, item: &Bound<'_, PyDict>, now: Option<f64>) -> PyResult<f64> {
-        let _ = py;
         let parse = |k: &str, def: &str| -> String {
             item.get_item(k).ok().flatten()
                 .and_then(|v| v.extract::<Option<String>>().ok().flatten())
