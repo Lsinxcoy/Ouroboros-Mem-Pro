@@ -500,6 +500,92 @@ impl PyMemoryCore {
         }
     }
 
+    // ---- PORT47 B3：查询族（opts 解析复用 query_opts_from_kwargs） ----
+    #[pyo3(signature = (q, k=8, **kwargs))]
+    fn query_ex(&self, py: Python<'_>, q: String, k: usize, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        let mut o = query_opts_from_kwargs(kwargs);
+        o.return_meta = true;
+        match self.core().query_ex_full(&q, k, &o) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (q, k=8, return_meta=false, fresh_quota=None, route_weights=None, **kwargs))]
+    fn query_hybrid(&self, py: Python<'_>, q: String, k: usize, return_meta: bool,
+                    fresh_quota: Option<i64>, route_weights: Option<&Bound<'_, PyAny>>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        let mut o = query_opts_from_kwargs(kwargs);
+        if let Some(kw) = kwargs {
+            o.relevance_mode = opt_str(kw, "relevance_mode").or(o.relevance_mode);
+        }
+        let rw: Option<Value> = route_weights.and_then(|item| {
+            let py2 = py;
+            let json_mod = py2.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (item,)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Value>(&s).ok()
+        });
+        let v = self.core().query_hybrid_surf(&q, k, &o, return_meta, fresh_quota, rw.as_ref());
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (q, k=8, expansion_limit=3, max_df_ratio=0.05, rerank_expanded=None, stats_cache=None, parallel_fetch=None, expansion_gate=None, **kwargs))]
+    fn query_expanded(&self, py: Python<'_>, q: String, k: usize, expansion_limit: usize,
+                      max_df_ratio: f64, rerank_expanded: Option<bool>, stats_cache: Option<bool>,
+                      parallel_fetch: Option<bool>, expansion_gate: Option<&Bound<'_, PyAny>>,
+                      kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        let _ = (rerank_expanded, stats_cache, parallel_fetch);
+        let gate: Option<Value> = expansion_gate.and_then(|item| {
+            let py2 = py;
+            let json_mod = py2.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (item,)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Value>(&s).ok()
+        });
+        let o = query_opts_from_kwargs(kwargs);
+        let hits = self.core().query_expanded_surf(&q, k, &o, expansion_limit, max_df_ratio, gate.as_ref());
+        let v = serde_json::to_value(&hits).map_err(|e| py_err(e))?;
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (q, channels=None, k=8, **kwargs))]
+    fn query_fused(&self, py: Python<'_>, q: String, channels: Option<Vec<String>>, k: usize, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        let o = query_opts_from_kwargs(kwargs);
+        let chans: Vec<String> = channels.unwrap_or_else(|| vec!["item".into(), "chunk".into()]);
+        let refs: Vec<&str> = chans.iter().map(|s| s.as_str()).collect();
+        match self.core().query_fused_surf(&q, &refs, k, &o) {
+            Ok(hits) => {
+                let v = serde_json::to_value(&hits).map_err(|e| py_err(e))?;
+                Ok(to_py_value(py, &v))
+            }
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (q, k=8, **kwargs))]
+    fn query_diverse(&self, py: Python<'_>, q: String, k: usize, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        let mut o = query_opts_from_kwargs(kwargs);
+        o.diversity = true;
+        match self.core().query_full(&q, k, &o) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (q, k=8, **kwargs))]
+    fn query_zones(&self, py: Python<'_>, q: String, k: usize, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        let o = query_opts_from_kwargs(kwargs);
+        let v = self.core().query_zones_surf(&q, k, &o);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (q, budget_tokens=1000, attribute=true, **kwargs))]
+    fn assemble_context(&self, py: Python<'_>, q: String, budget_tokens: usize, attribute: bool, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        let k = kwargs.and_then(|kw| opt_i64(kw, "k")).map(|n| n.max(0) as usize).unwrap_or(16);
+        let mut o = query_opts_from_kwargs(kwargs);
+        if o.track.is_none() { o.track = Some(false); }
+        let v = self.core().assemble_context_surf(&q, budget_tokens, attribute, k, &o);
+        Ok(to_py_value(py, &v))
+    }
+
     #[pyo3(signature = (item_id, reason="", by="", cascade=false))]
     fn invalidate(&self, py: Python<'_>, item_id: String, reason: &str, by: &str, cascade: bool) -> PyResult<PyObject> {
         let _ = by;
