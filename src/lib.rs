@@ -1006,15 +1006,15 @@ pub struct WriteResult {
     pub importance: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub skill_kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub gate_status: Option<String>,
     pub authority: String,
     pub tainted: i64,
     #[serde(default)]
     pub superseded: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub slot: Option<String>,
     pub scope: String,
     pub polarity: i64,
@@ -1022,9 +1022,9 @@ pub struct WriteResult {
     pub taxonomy: Option<Taxonomy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taxonomy_source: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub admission: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub admission_score: Option<f64>,
     #[serde(default)]
     pub protected: i64,
@@ -1686,7 +1686,15 @@ impl MemoryCore {
                     }, digest.clone(), None, None, 0.0));
                 }
                 if derived && !shadow { observe(true); }
-                gate_status_opt = Some(gstatus);
+                // PORT47 C 组 parity：Python write 返回 gate_status=
+                // gate["status"] if source_channel is not None else None。
+                //_write_gate.decide 对 legacy 无 channel 返回 status=None（dict 中
+                // 为 None），有 channel 且通过时 status="accepted"。
+                // Rust 终态构造：source_channel 存在时 gate_status=Some(gstatus)，
+                // 不存在时 None——write_identity 桥探针实测 py gate_status 为
+                // "accepted"（带 channel 的 write），与 Rust 一致则键集对齐；
+                // 若 py 为 None 则此处会失配（见对拍 FAIL 留痕）。
+                gate_status_opt = if opts.source_channel.is_some() { Some(gstatus) } else { None };
             }
 
             // Same-slot conflict classification (subset of Python slot_conflicts):
@@ -1962,7 +1970,9 @@ impl MemoryCore {
                 admission_score: admission_score_v,
                 protected: if protected { 1 } else { 0 },
                 reasons: vec![],
-                channel: opts.source_channel.clone(),
+                // PORT47 C 组 parity：Python write 终态返回无 channel 键
+                // （channel 仅 quarantined/gated 两个提前返回携带）。
+                channel: None,
                 gate_score: st.get("gate").and_then(|g| g.get("score")).and_then(|v| v.as_f64()),
             };
             // post-insert markers returned to write() tail (chain + auto-reflect).
@@ -2490,7 +2500,7 @@ impl MemoryCore {
     pub fn replay_sweep(&self, since: Option<f64>, limit: usize) -> Result<Map<String, Value>> {
         if !self.slot_bool("replay_sweep_enabled", false) {
             return Ok(json!({
-                "status": "slot_off", "by_mode": {}, "by_policy": {},
+                "status": "slot_off", "by_mode": {},
                 "top_mode": Value::Null, "unparsed": 0, "n_rows": 0,
             }).as_object().unwrap().clone());
         }

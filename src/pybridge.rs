@@ -28,6 +28,52 @@ fn to_py_value(py: Python<'_>, v: &Value) -> PyObject {
 }
 
 #[cfg(feature = "python")]
+fn item_from_dict(item: &Bound<'_, PyDict>) -> crate::Item {
+    let parse = |k: &str, def: &str| -> String {
+        item.get_item(k).ok().flatten()
+            .and_then(|v| v.extract::<Option<String>>().ok().flatten())
+            .unwrap_or_else(|| def.into())
+    };
+    let pf = |k: &str, def: f64| -> f64 {
+        item.get_item(k).ok().flatten()
+            .and_then(|v| v.extract::<Option<f64>>().ok().flatten())
+            .unwrap_or(def)
+    };
+    let pi = |k: &str, def: i64| -> i64 {
+        item.get_item(k).ok().flatten()
+            .and_then(|v| v.extract::<Option<i64>>().ok().flatten())
+            .unwrap_or(def)
+    };
+    crate::Item {
+        id: parse("id", ""), kind: parse("kind", "semantic"), content: parse("content", ""),
+        structured: item.get_item("structured").ok().flatten().and_then(|v| {
+            let s: String = v.extract::<Option<String>>().ok().flatten()?;
+            serde_json::from_str::<Value>(&s).ok()
+        }),
+        source_type: parse("source_type", "interaction"), source_ref: None,
+        source_trust: pf("source_trust", 0.6), authority: parse("authority", "user"),
+        provenance: None, tainted: pi("tainted", 0), tier: parse("tier", "short"),
+        importance: pf("importance", 0.5), importance_llm: None,
+        confidence: pf("confidence", 0.5), created_at: pf("created_at", 0.0),
+        last_access: pf("last_access", 0.0), access_count: pi("access_count", 0),
+        decay_rate: pf("decay_rate", 0.0),
+        negative: parse("negative", "") == "1" || parse("negative", "") == "true",
+        hash: parse("hash", ""), compiled_at: {
+            let v = pf("compiled_at", 0.0); if v == 0.0 { None } else { Some(v) }
+        },
+        split: parse("split", ""), valid_from: None, valid_to: None, depth: None,
+        slot: { let s = parse("slot", ""); if s.is_empty() { None } else { Some(s) } },
+        polarity: pi("polarity", 0), scope: parse("scope", ""), support: pi("support", 0),
+        version: pi("version", 0), node_type: parse("node_type", "fact"),
+        memory_type: parse("memory_type", "normal"), network: parse("network", "semantic"),
+        memory_tier: parse("memory_tier", "semantic"), skill_kind: None,
+        content_bg: { let s = parse("content_bg", ""); if s.is_empty() { None } else { Some(s) } },
+        schema_unit: None, protected: pi("protected", 0), archived_at: None,
+        source_channel: None, gate_status: None, m_source: None,
+    }
+}
+
+#[cfg(feature = "python")]
 fn opt_str(m: &Bound<'_, PyDict>, k: &str) -> Option<String> {
     m.get_item(k).ok().flatten().and_then(|v| v.extract::<Option<String>>().ok().flatten())
 }
@@ -792,6 +838,452 @@ impl PyMemoryCore {
             }
             None => Ok(py.None()),
         }
+    }
+
+    // ---- PORT47 C 组：57 方法桥补齐（只读/写变异/管理面） ----
+    fn get_item(&self, py: Python<'_>, item_id: String) -> PyResult<PyObject> {
+        // PORT47 C 组 parity：get_item 键集须与 Python `_row(SELECT *)` 一致——
+        // serde 跳过 None 的可选字段（valid_to 等）会缺键。改为显式全列映射，
+        // 缺列（旧库）以 None 补齐，保证键集恒等（values 以库内实测为准）。
+        match self.core().get_item(&item_id) {
+            Ok(Some(it)) => {
+                let mut m = serde_json::to_value(&it).map_err(|e| py_err(e))?
+                    .as_object().cloned().unwrap_or_default();
+                const ALL_COLS: &[&str] = &[
+                    "archived_at", "gate_score", "gate_status", "m_source", "skill_kind",
+                    "slot", "source_channel", "source_ref", "structured", "valid_to",
+                ];
+                for c in ALL_COLS {
+                    m.entry((*c).to_string()).or_insert(Value::Null);
+                }
+                // gate_score 为 Rust Item 未建模列：从库内直读补齐（无则保持 null）。
+                if m.get("gate_score") == Some(&Value::Null) {
+                    let id_for_q = item_id.clone();
+                    let gs = self.core().store.with_conn(|conn| {
+                        Ok(conn.query_row(
+                            "SELECT gate_score FROM items WHERE id=?1",
+                            rusqlite::params![id_for_q], |r| r.get::<_, Option<f64>>(0))
+                            .ok().flatten())
+                    }).unwrap_or(None);
+                    if let Some(g) = gs { m.insert("gate_score".into(), json!(g)); }
+                }
+                Ok(to_py_value(py, &Value::Object(m)))
+            }
+            Ok(None) => Ok(py.None()),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (kind, profile=None))]
+    fn decay_rate_for(&self, kind: String, profile: Option<String>) -> f64 {
+        self.core().decay_rate_for_surf(&kind, profile.as_deref())
+    }
+
+    fn dead_slots(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = json!(self.core().dead_slots());
+        Ok(to_py_value(py, &v))
+    }
+
+    #[getter]
+    fn slots_read(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = json!(self.core().slots_read());
+        Ok(to_py_value(py, &v))
+    }
+
+    fn scopes(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = json!(self.core().scopes_surf());
+        Ok(to_py_value(py, &v))
+    }
+
+    fn last_route_meta(&self, py: Python<'_>) -> PyResult<PyObject> {
+        match self.core().last_route_meta() {
+            Some(v) => Ok(to_py_value(py, &v)),
+            None => Ok(py.None()),
+        }
+    }
+
+    #[pyo3(signature = (item_id, score=None))]
+    fn apply_label(&self, py: Python<'_>, item_id: String, score: Option<f64>) -> PyResult<PyObject> {
+        match self.core().apply_label(&item_id, score) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (item_id, score=None))]
+    fn set_importance_llm(&self, py: Python<'_>, item_id: String, score: Option<f64>) -> PyResult<PyObject> {
+        match self.core().set_importance_llm(&item_id, score) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    fn utility_distribution(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = self.core().utility_distribution();
+        Ok(to_py_value(py, &v))
+    }
+
+    fn utility_helpful_rate(&self, item_id: String) -> f64 {
+        self.core().utility_helpful_rate(&item_id)
+    }
+
+    #[pyo3(signature = (item, now=None, max_age_days=90.0))]
+    fn fresh(&self, item: &Bound<'_, PyDict>, now: Option<f64>, max_age_days: f64) -> bool {
+        let it = item_from_dict(item);
+        self.core().fresh_pub(&it, now, max_age_days)
+    }
+
+    #[pyo3(signature = (item, now=None))]
+    fn retention_breakdown(&self, py: Python<'_>, item: &Bound<'_, PyDict>, now: Option<f64>) -> PyResult<PyObject> {
+        let it = item_from_dict(item);
+        let v = self.core().retention_breakdown_pub(&it, now);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (tier, kind, retention, age_days=None, purge_after_days=90.0))]
+    fn should_archive_now(&self, tier: String, kind: String, retention: f64, age_days: Option<f64>, purge_after_days: f64) -> bool {
+        let _ = purge_after_days;
+        self.core().should_archive_now_pub(&tier, &kind, retention, age_days)
+    }
+
+    #[pyo3(signature = (scope=None))]
+    fn scope_stats(&self, py: Python<'_>, scope: Option<String>) -> PyResult<PyObject> {
+        let v = self.core().scope_stats(scope.as_deref());
+        Ok(to_py_value(py, &v))
+    }
+
+    fn library_health(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = self.core().library_health();
+        Ok(to_py_value(py, &v))
+    }
+
+    fn recall_mode_stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let v = self.core().recall_mode_stats();
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (chunk_id))]
+    fn drift(&self, py: Python<'_>, chunk_id: String) -> PyResult<PyObject> {
+        let v = self.core().drift(&chunk_id);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (item_id))]
+    fn drift_curve(&self, py: Python<'_>, item_id: String) -> PyResult<PyObject> {
+        let v = self.core().drift_curve(&item_id);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (metric=None))]
+    fn metric_ledger(&self, py: Python<'_>, metric: Option<String>) -> PyResult<PyObject> {
+        let v = json!(self.core().metric_ledger(metric.as_deref()));
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (prefix=""))]
+    fn metric_names(&self, py: Python<'_>, prefix: &str) -> PyResult<PyObject> {
+        let v = json!(self.core().metric_names_surf(&prefix));
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (item_ids=None, hops=1, as_of=None))]
+    fn graph_expand(&self, py: Python<'_>, item_ids: Option<Vec<String>>, hops: usize, as_of: Option<f64>) -> PyResult<PyObject> {
+        let _ = as_of;
+        let ids = item_ids.unwrap_or_default();
+        let v = json!(self.core().graph_expand(&ids, hops));
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (name, entity_type=None, as_of=None))]
+    fn entity_lookup(&self, py: Python<'_>, name: String, entity_type: Option<String>, as_of: Option<f64>) -> PyResult<PyObject> {
+        let _ = as_of;
+        let v = json!(self.core().entity_lookup(&name, entity_type.as_deref()));
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (from_id, to_id, max_hops=3, now=None, as_of=None))]
+    fn provenance_path(&self, py: Python<'_>, from_id: String, to_id: String, max_hops: usize, now: Option<f64>, as_of: Option<f64>) -> PyResult<PyObject> {
+        let ts = as_of.or(now);
+        let v = json!(self.core().provenance_path_surf(&from_id, &to_id, max_hops, ts));
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (item_id))]
+    fn versions(&self, py: Python<'_>, item_id: String) -> PyResult<PyObject> {
+        let v = json!(self.core().versions_surf(&item_id));
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (since=None, limit=5000))]
+    fn replay_sweep(&self, py: Python<'_>, since: Option<f64>, limit: usize) -> PyResult<PyObject> {
+        match self.core().replay_sweep(since, limit) {
+            Ok(m) => Ok(to_py_value(py, &Value::Object(m))),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (child_id, parent_id, relation="derived_from"))]
+    fn link_derived(&self, py: Python<'_>, child_id: &str, parent_id: &str, relation: &str) -> PyResult<PyObject> {
+        let v = self.core().link_derived(&child_id, &parent_id, &relation);
+        Ok(to_py_value(py, &v))
+    }
+
+    fn fuse(&self, py: Python<'_>, target_id: String, source_id: String) -> PyResult<PyObject> {
+        match self.core().fuse(&target_id, &source_id) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (item_id))]
+    fn restore_retired(&self, py: Python<'_>, item_id: String) -> PyResult<PyObject> {
+        let v = self.core().restore_retired(&item_id);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (epsilon_rate=0.2, min_retrieved=3))]
+    fn retire_by_fitness(&self, py: Python<'_>, epsilon_rate: f64, min_retrieved: i64) -> PyResult<PyObject> {
+        let v = self.core().retire_by_fitness(epsilon_rate, min_retrieved);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (mark_stale=true))]
+    fn reconcile(&self, py: Python<'_>, mark_stale: bool) -> PyResult<PyObject> {
+        let v = self.core().reconcile(mark_stale);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (content, source, slot="self:identity", evidence_ids=None))]
+    fn write_identity(&self, py: Python<'_>, content: &str, source: &Bound<'_, PyDict>, slot: &str, evidence_ids: Option<Vec<String>>) -> PyResult<PyObject> {
+        let src = source_from_dict(source);
+        let ids: Vec<String> = evidence_ids.unwrap_or_default();
+        match self.core().write_identity(&content, &src, &slot, &ids) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (item_id, new_stance, evidence_refs, source, confidence=0.5))]
+    fn revise_belief(&self, py: Python<'_>, item_id: String, new_stance: String, evidence_refs: Vec<String>, source: &Bound<'_, PyDict>, confidence: f64) -> PyResult<PyObject> {
+        let src = source_from_dict(source);
+        match self.core().revise_belief(&item_id, &new_stance, &evidence_refs, &src, confidence) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (item_id, content, source))]
+    fn revise_identity(&self, py: Python<'_>, item_id: String, content: String, source: &Bound<'_, PyDict>) -> PyResult<PyObject> {
+        let src = source_from_dict(source);
+        match self.core().revise_identity(&item_id, &content, &src) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (topic, stance, evidence_refs, source, confidence=0.5))]
+    fn observe_preference(&self, py: Python<'_>, topic: String, stance: String, evidence_refs: Vec<String>, source: &Bound<'_, PyDict>, confidence: f64) -> PyResult<PyObject> {
+        let src = source_from_dict(source);
+        match self.core().observe_preference(&topic, &stance, &evidence_refs, &src, confidence) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (session))]
+    fn distill_trajectories(&self, py: Python<'_>, session: String) -> PyResult<PyObject> {
+        let v = crate::reflection_loop::distill_trajectories(self.core(), &session);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (session, plan_index=-1, max_steps=None))]
+    fn execute_plan(&self, py: Python<'_>, session: String, plan_index: i64, max_steps: Option<usize>) -> PyResult<PyObject> {
+        let v = crate::reflection_loop::execute_plan(self.core(), &session, plan_index, max_steps);
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (path, include_audit=true))]
+    fn export_dump(&self, py: Python<'_>, path: String, include_audit: bool) -> PyResult<PyObject> {
+        match self.core().export_dump(&path, include_audit) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (name, steps, source, scope="default", risk="high", pitfalls=None, checks=None, conditions="", status="draft", outcome="success", evidence_ids=None, verification=None, preconditions=None, tools=None, failure_modes=None, recovery_strategies=None, m_source=None, source_channel=None, gate_utility=None, gate_surprise=None, violation_count=0))]
+    #[allow(clippy::too_many_arguments)]
+    fn write_procedure(&self, py: Python<'_>, name: String, steps: Vec<String>, source: &Bound<'_, PyDict>,
+                       scope: &str, risk: &str, pitfalls: Option<Vec<String>>, checks: Option<Vec<String>>,
+                       conditions: &str, status: &str, outcome: &str, evidence_ids: Option<Vec<String>>,
+                       verification: Option<&Bound<'_, PyAny>>, preconditions: Option<Vec<String>>,
+                       tools: Option<Vec<String>>, failure_modes: Option<Vec<String>>,
+                       recovery_strategies: Option<Vec<String>>, m_source: Option<String>,
+                       source_channel: Option<String>, gate_utility: Option<f64>,
+                       gate_surprise: Option<f64>, violation_count: i64) -> PyResult<PyObject> {
+        // PORT47 C 组：Python 桥层 py_to_value 在 pymethods 内不可作关联函数调用，
+        // 此处内联同一 json 往返逻辑（与 py_to_value 辅助函数等价）。
+        fn conv(py: Python<'_>, o: &Bound<'_, PyAny>) -> Option<Value> {
+            let json_mod = py.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (o,)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Value>(&s).ok()
+        }
+        let src = source_from_dict(source);
+        let ver: Value = verification.and_then(|x| conv(py, x)).unwrap_or(Value::Null);
+        let v = self.core().write_procedure(&name, &steps, &src, &scope, &risk,
+            &pitfalls.unwrap_or_default(), &checks.unwrap_or_default(), &conditions,
+            status, outcome, &evidence_ids.unwrap_or_default(), &ver,
+            &preconditions.unwrap_or_default(), &tools.unwrap_or_default(),
+            &failure_modes.unwrap_or_default(), &recovery_strategies.unwrap_or_default(),
+            m_source.as_deref(), source_channel.as_deref(), gate_utility, gate_surprise, violation_count);
+        match v {
+            Ok(rv) => Ok(to_py_value(py, &rv)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (name, scope=None))]
+    fn get_procedure(&self, py: Python<'_>, name: String, scope: Option<String>) -> PyResult<PyObject> {
+        match self.core().get_procedure(&name, scope.as_deref()) {
+            Some(v) => Ok(to_py_value(py, &v)),
+            None => Ok(py.None()),
+        }
+    }
+
+    #[pyo3(signature = (scope=None))]
+    fn list_procedures(&self, py: Python<'_>, scope: Option<String>) -> PyResult<PyObject> {
+        let v = json!(self.core().list_procedures(scope.as_deref()));
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (name, approved=false, scope=None))]
+    fn apply_procedure(&self, py: Python<'_>, name: String, approved: bool, scope: Option<String>) -> PyResult<PyObject> {
+        let v = self.core().apply_procedure(&name, approved, scope.as_deref());
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (name, passed=None, heldout=false, scope=None, probes=None, repeat=None, sealed=None, matched_control=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_procedure(&self, py: Python<'_>, name: String, passed: Option<bool>, heldout: bool,
+                        scope: Option<String>, probes: Option<&Bound<'_, PyAny>>,
+                        repeat: Option<i64>, sealed: Option<bool>,
+                        matched_control: Option<bool>) -> PyResult<PyObject> {
+        fn conv(py: Python<'_>, o: &Bound<'_, PyAny>) -> Option<Value> {
+            let json_mod = py.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (o,)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Value>(&s).ok()
+        }
+        let pv: Option<Value> = probes.and_then(|x| conv(py, x));
+        match self.core().verify_procedure(&name, passed, heldout, scope.as_deref(),
+            pv.as_ref(), repeat, sealed, matched_control) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (name, delta=1, scope=None))]
+    fn record_procedure_violation(&self, py: Python<'_>, name: String, delta: i64, scope: Option<String>) -> PyResult<PyObject> {
+        match self.core().record_procedure_violation(&name, delta, scope.as_deref()) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (task, method, passed, evidence_ids=None, source=None, scope="default", gate_utility=None, gate_surprise=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn record_task_result(&self, py: Python<'_>, task: String, method: String, passed: bool,
+                          evidence_ids: Option<Vec<String>>, source: Option<&Bound<'_, PyDict>>,
+                          scope: &str, gate_utility: Option<f64>,
+                          gate_surprise: Option<f64>) -> PyResult<PyObject> {
+        let src: Option<crate::Source> = source.map(source_from_dict);
+        let ids: Vec<String> = evidence_ids.unwrap_or_default();
+        match self.core().record_task_result(&task, &method, passed, &ids,
+            src.as_ref(), scope, gate_utility, gate_surprise) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (name, effect=None, pair_id=None, execution_mode="regular", effect_status=None, outcome=None, detail=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn record_effect(&self, py: Python<'_>, name: String, effect: Option<f64>, pair_id: Option<String>,
+                     execution_mode: &str, effect_status: Option<String>, outcome: Option<f64>,
+                     detail: Option<&Bound<'_, PyAny>>) -> PyResult<PyObject> {
+        fn conv(py: Python<'_>, o: &Bound<'_, PyAny>) -> Option<Value> {
+            let json_mod = py.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (o,)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Value>(&s).ok()
+        }
+        let dv: Option<Value> = detail.and_then(|x| conv(py, x));
+        match self.core().record_effect_surf(&name, effect, pair_id.as_deref(),
+            execution_mode, effect_status.as_deref(), outcome, dv.as_ref()) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (query, reason=""))]
+    fn record_skip(&self, py: Python<'_>, query: &str, reason: &str) -> PyResult<PyObject> {
+        let v = json!(self.core().record_skip(query, reason));
+        Ok(to_py_value(py, &v))
+    }
+
+    fn record_trace(&self, py: Python<'_>, trace: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        fn conv(py: Python<'_>, o: &Bound<'_, PyAny>) -> Option<Value> {
+            let json_mod = py.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (o,)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Value>(&s).ok()
+        }
+        let v: Value = conv(py, trace).ok_or_else(|| py_err("bad trace"))?;
+        match self.core().record_trace_value(&v) {
+            Ok(rv) => Ok(to_py_value(py, &rv)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (ops, source=None))]
+    fn apply_operations(&self, py: Python<'_>, ops: &Bound<'_, PyAny>,
+                        source: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
+        fn conv(py: Python<'_>, o: &Bound<'_, PyAny>) -> Option<Value> {
+            let json_mod = py.import("json").ok()?;
+            let s = json_mod.call_method1("dumps", (o,)).ok()?.extract::<String>().ok()?;
+            serde_json::from_str::<Value>(&s).ok()
+        }
+        let arr: Vec<Value> = conv(py, ops)
+            .and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        let src: Option<crate::Source> = source.map(source_from_dict);
+        match self.core().apply_operations(&arr, src.as_ref()) {
+            Ok(v) => Ok(to_py_value(py, &v)),
+            Err(e) => Err(py_err(e)),
+        }
+    }
+
+    #[pyo3(signature = (unit_id, k=5))]
+    fn schema_candidates(&self, py: Python<'_>, unit_id: String, k: usize) -> PyResult<PyObject> {
+        let v = json!(self.core().schema_candidates(&unit_id, k).into_iter().map(|x| x.to_json()).collect::<Vec<_>>());
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (item_ids=None))]
+    fn schema_unit_views(&self, py: Python<'_>, item_ids: Option<Vec<String>>) -> PyResult<PyObject> {
+        let v = json!(self.core().schema_unit_views(item_ids.as_deref()).into_iter().map(|x| x.to_json()).collect::<Vec<_>>());
+        Ok(to_py_value(py, &v))
+    }
+
+    #[pyo3(signature = (page_type, topic, evidence_ids=None, content=None))]
+    fn rebuild_page(&self, py: Python<'_>, page_type: String, topic: String,
+                    evidence_ids: Option<Vec<String>>, content: Option<String>) -> PyResult<PyObject> {
+        let _ = content;
+        let ids: Option<Vec<String>> = evidence_ids;
+        let v = self.core().rebuild_page(&page_type, &topic, ids.as_deref());
+        Ok(to_py_value(py, &v))
+    }
+
+
+    /// PORT47 C 组结案（1/57）：与 Python MemoryCore.open 同名同义
+    /// （chunk_id → {chunk, parents, items}）；内部走 open_chunk_surf。
+    fn open(&self, py: Python<'_>, chunk_id: String) -> PyResult<PyObject> {
+        let v = self.core().open_chunk_surf(&chunk_id);
+        Ok(to_py_value(py, &v))
     }
 
     fn close(&self) -> PyResult<()> { Ok(()) }
