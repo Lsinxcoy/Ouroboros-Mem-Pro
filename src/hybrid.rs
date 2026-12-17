@@ -366,17 +366,23 @@ impl MemoryCore {
                     Ok(crate::intelligence::vector_index::search(c, &qvec, vk, &model_id, allowed.as_deref()))
                 }).unwrap_or_default(),
             };
+            let hash_map: HashMap<String, String> = self.store.with_conn(|c| {
+                let mut m: HashMap<String, String> = HashMap::new();
+                if let Ok(mut st) = c.prepare_cached("SELECT item_id, content_hash FROM item_vectors WHERE model_id=?1") {
+                    if let Ok(mut rs) = st.query(rusqlite::params![&model_id]) {
+                        while let Ok(Some(r)) = rs.next() {
+                            let id: String = r.get(0).unwrap_or_default();
+                            if let Ok(Some(h)) = r.get::<_, Option<String>>(1) { m.insert(id, h); }
+                        }
+                    }
+                }
+                Ok(m)
+            }).unwrap_or_default();
             let mut vrows: Vec<Hit> = Vec::new();
             for v in vh {
                 let Some(it) = self.active_item(&v.item_id, opts.as_of, opts.scope.as_deref(), opts.safe) else { continue };
                 if schema_on && it.schema_unit.unwrap_or(0) != 0 { continue; }
-                let meta_ok: Option<String> = self.store.with_conn(|c| {
-                    Ok(c.query_row(
-                        "SELECT content_hash FROM item_vectors WHERE item_id=?1 AND model_id=?2",
-                        rusqlite::params![v.item_id, model_id],
-                        |r| r.get::<_, Option<String>>(0)).ok().flatten())
-                }).unwrap_or(None);
-                if meta_ok.as_deref() != Some(it.hash.as_str()) { continue; }
+                if hash_map.get(&v.item_id).map(|s| s.as_str()) != Some(it.hash.as_str()) { continue; }
                 let mut h = crate::make_hit(&it, now, 0.0, None);
                 h.score = v.score;
                 h.breakdown.insert("vector".into(), json!(v.score));

@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS chunks (
   node_type TEXT NOT NULL DEFAULT 'concept',
   memory_type TEXT NOT NULL DEFAULT 'normal',
   network TEXT NOT NULL DEFAULT 'semantic',
-  memory_tier TEXT NOT NULL DEFAULT 'long_term');
+  memory_tier TEXT NOT NULL DEFAULT 'long_term',
+  content_bg TEXT);
 CREATE TABLE IF NOT EXISTS tombstones (
   id TEXT PRIMARY KEY, item_id TEXT NOT NULL, content_hash TEXT,
   ts REAL NOT NULL, reason TEXT, detail TEXT);

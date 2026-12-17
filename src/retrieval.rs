@@ -34,11 +34,17 @@ pub fn relevance_of(query: &str, content: &str) -> f64 {
 
 pub fn relevance_pre(q2: &HashSet<String>, content: &str, bg: Option<&str>) -> f64 {
     if q2.is_empty() { return 0.0; }
-    let c2: HashSet<String> = match bg {
-        Some(b) if !b.is_empty() => b.split('\u{1f}').map(|s| s.to_string()).collect(),
-        _ => bigrams_normalized(&normalize(content)),
+    // D3.0 性能：不建 per-item HashSet<String>。
+    // - bg 字符串由 encode_bigrams 生成（HashSet 去重后 join '\u{1f}'）→ token 无重复，
+    //   直接 split + filter 计数 == |q2 ∩ c2|。
+    // - 无 bg 分支：bigram 集成员 ⇔ 该两字符窗是归一化文本的子串 → 对 q2 成员逐个 contains。
+    let hit_n: usize = match bg {
+        Some(b) if !b.is_empty() => b.split('\u{1f}').filter(|t| q2.contains(*t)).count(),
+        // 无 bg（少见：仅无缓存的新行）保留旧集合语义（q 为单字符时 q2 是单字符 token，
+        // 不能用子串 contains 代替窗口集合成员检验）。
+        _ => q2.intersection(&bigrams_normalized(&normalize(content))).count(),
     };
-    q2.intersection(&c2).count() as f64 / q2.len() as f64
+    hit_n as f64 / q2.len() as f64
 }
 
 pub fn structure_score_item(item: &Item) -> f64 {
@@ -201,5 +207,34 @@ pub fn unit_rows(rows: Vec<Item>, unit: &str) -> Result<Vec<Item>, String> {
             Ok(out)
         }
         other => Err(format!("unknown retrieval unit: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod rel_pre_tests {
+    use super::*;
+    fn old_rel(q2: &HashSet<String>, content: &str, bg: Option<&str>) -> f64 {
+        if q2.is_empty() { return 0.0; }
+        let c2: HashSet<String> = match bg {
+            Some(b) if !b.is_empty() => b.split('\u{1f}').map(|s| s.to_string()).collect(),
+            _ => crate::bigrams_normalized(&crate::normalize(content)),
+        };
+        q2.intersection(&c2).count() as f64 / q2.len() as f64
+    }
+    #[test]
+    fn relevance_pre_matches_reference() {
+        let samples = ["部署 记忆", "abc", "a", "", "重复重复", "  spaced  out ", "hello world 42", "中文混合 abc 123", "aa"];
+        let contents = ["部署 记忆系统的方式", "abc", "abcabc", "重复重复重复", "", "HELLO world", "12345", "aa a"];
+        for q in samples {
+            for c in contents {
+                let q2 = crate::bigrams_normalized(&crate::normalize(q));
+                let bg = crate::encode_bigrams(c);
+                for bgopt in [None, Some(bg.as_str())] {
+                    let a = relevance_pre(&q2, c, bgopt);
+                    let b = old_rel(&q2, c, bgopt);
+                    assert_eq!(a, b, "q={q} c={c} bg={bgopt:?}");
+                }
+            }
+        }
     }
 }

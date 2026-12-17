@@ -67,7 +67,7 @@ pub fn all_items_filtered(
     }
     let mut sql = "SELECT * FROM items".to_string();
     if !conds.is_empty() { sql.push_str(" WHERE "); sql.push_str(&conds.join(" AND ")); }
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let mut rows = match as_of {
         Some(t) if !include_invalid => stmt.query(params![t]).map_err(|e| e.to_string())?,
         _ => stmt.query([]).map_err(|e| e.to_string())?,
@@ -92,13 +92,14 @@ pub fn insert_chunk(
     conn.execute(
         "INSERT OR IGNORE INTO chunks (id, episode_id, start_ts, end_ts, summary,
            importance, source_trust, decay_rate, last_access, access_count, tier,
-           parents, tainted, authority, provenance, raw, valid_from, valid_to, scope, support)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+           parents, tainted, authority, provenance, raw, valid_from, valid_to, scope, support, content_bg)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
         params![cid, episode_id, start_ts, end_ts, summary, importance, source_trust,
             decay_rate, end_ts, tier,
             serde_json::to_string(&parents).unwrap(), tainted, authority,
             provenance.map(|p| serde_json::to_string(p).unwrap()),
-            raw, valid_from.unwrap_or(end_ts), valid_to, scope, support],
+            raw, valid_from.unwrap_or(end_ts), valid_to, scope, support,
+            crate::encode_bigrams(summary)],
     ).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -125,10 +126,11 @@ pub struct Chunk {
     pub last_access: Option<f64>,
     pub access_count: i64,
     pub tier: String,
+    pub content_bg: Option<String>,
 }
 
 pub fn get_chunk(conn: &Connection, cid: &str) -> Option<Chunk> {
-    let mut stmt = conn.prepare("SELECT * FROM chunks WHERE id=?1").ok()?;
+    let mut stmt = conn.prepare_cached("SELECT * FROM chunks WHERE id=?1").ok()?;
     let mut rows = stmt.query(params![cid]).ok()?;
     let r = rows.next().ok()??;
     let parents_raw: Option<String> = r.get("parents").ok().flatten();
@@ -157,6 +159,7 @@ pub fn get_chunk(conn: &Connection, cid: &str) -> Option<Chunk> {
         last_access: opt_f64(r, "last_access"),
         access_count: r.get::<_, i64>("access_count").unwrap_or(0),
         tier: r.get::<_, String>("tier").unwrap_or_else(|_| "long".into()),
+        content_bg: r.get::<_, Option<String>>("content_bg").ok().flatten(),
     })
 }
 
@@ -186,7 +189,7 @@ pub fn chunk_as_item(ch: &Chunk) -> Item {
         support: ch.support, version: 0, node_type: "concept".into(),
         memory_type: "normal".into(), network: "semantic".into(),
         memory_tier: "long_term".into(), skill_kind: None,
-        content_bg: None, schema_unit: Some(0), protected: 0, archived_at: None, source_channel: None, gate_status: None, m_source: None,
+        content_bg: ch.content_bg.clone(), schema_unit: Some(0), protected: 0, archived_at: None, source_channel: None, gate_status: None, m_source: None,
     }
 }
 
@@ -200,9 +203,11 @@ pub fn all_chunks(conn: &Connection, as_of: Option<f64>, include_invalid: bool, 
             binds.push(t); binds.push(t);
         }
     }
-    let mut sql = "SELECT * FROM chunks".to_string();
+    let mut sql = "SELECT id, episode_id, start_ts, end_ts, summary, importance, source_trust, decay_rate, \
+        last_access, access_count, tier, parents, tainted, authority, provenance, valid_from, valid_to, \
+        scope, support, content_bg FROM chunks".to_string();
     if !conds.is_empty() { sql.push_str(" WHERE "); sql.push_str(&conds.join(" AND ")); }
-    let mut stmt = match conn.prepare(&sql) { Ok(s) => s, Err(_) => return Vec::new() };
+    let mut stmt = match conn.prepare_cached(&sql) { Ok(s) => s, Err(_) => return Vec::new() };
     let mut rows = match stmt.query(rusqlite::params_from_iter(binds.iter())) { Ok(r) => r, Err(_) => return Vec::new() };
     let mut out = Vec::new();
     while let Ok(Some(r)) = rows.next() {
@@ -211,13 +216,21 @@ pub fn all_chunks(conn: &Connection, as_of: Option<f64>, include_invalid: bool, 
             .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()).unwrap_or_default();
         let prov_raw: Option<String> = r.get("provenance").ok().flatten();
         let provenance = prov_raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let cid: String = r.get::<_, String>("id").unwrap_or_default();
+        let summary_val: String = r.get::<_, Option<String>>("summary").ok().flatten().unwrap_or_default();
+        let mut content_bg: Option<String> = r.get::<_, Option<String>>("content_bg").ok().flatten();
+        if content_bg.is_none() {
+            let b = crate::encode_bigrams(&summary_val);
+            let _ = conn.execute("UPDATE chunks SET content_bg=?1 WHERE id=?2", params![b, cid]);
+            content_bg = Some(b);
+        }
         let ch = Chunk {
-            id: r.get::<_, String>("id").unwrap_or_default(),
+            id: cid,
             episode_id: r.get::<_, String>("episode_id").unwrap_or_default(),
             start_ts: r.get::<_, f64>("start_ts").unwrap_or(0.0),
             end_ts: r.get::<_, f64>("end_ts").unwrap_or(0.0),
-            summary: r.get::<_, Option<String>>("summary").ok().flatten().unwrap_or_default(),
-            raw: r.get::<_, Option<String>>("raw").ok().flatten().unwrap_or_default(),
+            summary: summary_val,
+            raw: String::new(),
             parents,
             tainted: r.get::<_, i64>("tainted").unwrap_or(0),
             authority: r.get::<_, String>("authority").unwrap_or_else(|_| "unknown".into()),
@@ -232,6 +245,7 @@ pub fn all_chunks(conn: &Connection, as_of: Option<f64>, include_invalid: bool, 
             last_access: opt_f64(r, "last_access"),
             access_count: r.get::<_, i64>("access_count").unwrap_or(0),
             tier: r.get::<_, String>("tier").unwrap_or_else(|_| "long".into()),
+            content_bg,
         };
         let item = chunk_as_item(&ch);
         if scope.map(|s| item.scope == s).unwrap_or(true) { out.push(item); }

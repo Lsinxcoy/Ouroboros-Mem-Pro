@@ -698,12 +698,44 @@ fn ensure_column(conn: &Connection, table: &str, name: &str, decl: &str) -> Resu
     Ok(())
 }
 
+/// D1 性能：旧库 chunks 回填 bigram 列。格式与 items.content_bg 完全一致：
+/// encode_bigrams(summary) = sorted(bigrams_normalized(normalize(summary))) join '\u{1f}'。
+fn backfill_chunk_bg(conn: &Connection) {
+    let n: i64 = match conn.query_row("SELECT COUNT(*) FROM chunks WHERE content_bg IS NULL", [], |r| r.get(0)) {
+        Ok(v) => v, Err(_) => return,
+    };
+    if n == 0 { return; }
+    let todo: Vec<(String, String)> = {
+        let mut st = match conn.prepare("SELECT id, COALESCE(summary,'') FROM chunks WHERE content_bg IS NULL") {
+            Ok(s) => s, Err(_) => return,
+        };
+        let it = match st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            Ok(x) => x, Err(_) => return,
+        };
+        it.filter_map(|x| x.ok()).collect()
+    };
+    if todo.is_empty() { return; }
+    if let Ok(tx) = conn.unchecked_transaction() {
+        if let Ok(mut up) = tx.prepare("UPDATE chunks SET content_bg=?1 WHERE id=?2") {
+            for (id, summary) in &todo {
+                let _ = up.execute(params![crate::encode_bigrams(summary), id]);
+            }
+        }
+        let _ = tx.commit();
+    }
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open(&path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        // D2 性能：WAL 下 synchronous=NORMAL 安全（断电可能丢最近事务、不损坏库）。
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "cache_size", -65536i64)?;
+        conn.pragma_update(None, "mmap_size", 268435456i64)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.execute_batch(schema::DDL)?;
         // Additive migrations mirroring Python _ensure_columns for the tables
         // this slice uses. All idempotent. Run BEFORE indexes: old DBs may
@@ -767,11 +799,13 @@ impl Store {
         ensure_column(&conn, "chunks", "memory_type", "TEXT NOT NULL DEFAULT 'normal'")?;
         ensure_column(&conn, "chunks", "network", "TEXT NOT NULL DEFAULT 'semantic'")?;
         ensure_column(&conn, "chunks", "memory_tier", "TEXT NOT NULL DEFAULT 'long_term'")?;
+        ensure_column(&conn, "chunks", "content_bg", "TEXT")?;
         ensure_column(&conn, "task_traces", "steps", "TEXT")?;
         ensure_column(&conn, "task_traces", "failure_component", "TEXT")?;
         // Backfill valid_from for pre-T82 rows (Python _ensure_columns parity).
         let _ = conn.execute("UPDATE items SET valid_from = created_at WHERE valid_from IS NULL", []);
         let _ = conn.execute("UPDATE chunks SET valid_from = end_ts WHERE valid_from IS NULL", []);
+        backfill_chunk_bg(&conn);
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_items_hash ON items(hash);
              CREATE INDEX IF NOT EXISTS ix_items_kind ON items(kind);
@@ -1152,6 +1186,8 @@ pub struct MemoryCore {
     pub pending_reflect: Mutex<std::collections::BTreeMap<String, (f64, Vec<String>)>>,
     pub util_pending: Mutex<i64>,
     pub route_stats: Mutex<Value>,
+    /// D2：utility 侧车缓存 (mtime_len_sig, map)
+    pub utility_cache: Mutex<Option<((u64, u128), crate::retrieval::UtilityMap)>>,
     pub intel: intelligence::IntelligenceSlots,
 }
 
@@ -1170,6 +1206,7 @@ impl MemoryCore {
             pending_reflect: Mutex::new(std::collections::BTreeMap::new()),
             util_pending: Mutex::new(0),
             route_stats: Mutex::new(json!({"calls": 0, "channels": {}, "last": Value::Null})),
+            utility_cache: Mutex::new(None),
             intel: intelligence::IntelligenceSlots::default(),
         })
     }
@@ -1265,7 +1302,7 @@ impl MemoryCore {
     }
 
     fn get_item_conn(&self, conn: &Connection, id: &str) -> Result<Option<Item>> {
-        let mut stmt = conn.prepare("SELECT * FROM items WHERE id=?1")?;
+        let mut stmt = conn.prepare_cached("SELECT * FROM items WHERE id=?1")?;
         let mut rows = stmt.query(params![id])?;
         if let Some(row) = rows.next()? {
             Ok(Some(row_to_item(row)?))

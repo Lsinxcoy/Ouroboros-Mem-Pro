@@ -15,6 +15,18 @@ impl MemoryCore {
 
     pub fn load_utility(&self) -> UtilityMap {
         let path = self.utility_file();
+        let sig: Option<(u64, u128)> = std::fs::metadata(&path).ok().map(|m| {
+            let mtime = m.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos()).unwrap_or(0);
+            (m.len(), mtime)
+        });
+        let Some(sig) = sig else { return HashMap::new(); };
+        if let Ok(g) = self.utility_cache.lock() {
+            if let Some((k, m)) = g.as_ref() {
+                if *k == sig { return m.clone(); }
+            }
+        }
         let txt = match std::fs::read_to_string(&path) { Ok(t) => t, Err(_) => return HashMap::new() };
         let v: Value = match serde_json::from_str(&txt) { Ok(v) => v, Err(_) => return HashMap::new() };
         let items = v.get("items").and_then(|x| x.as_object());
@@ -27,6 +39,7 @@ impl MemoryCore {
                 });
             }
         }
+        if let Ok(mut g) = self.utility_cache.lock() { *g = Some((sig, out.clone())); }
         out
     }
 
