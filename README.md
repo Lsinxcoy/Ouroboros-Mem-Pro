@@ -67,6 +67,7 @@ Python 写的库可由 Rust 打开读写，Rust 写的库可由 Python 读取检
   截断/schema_on 跳过、graph 用 `EntityGraph.expand(lexical top5, hops=1)`、schema 道
   `use_schema` 覆盖 + `schema_retrieval_weight`、RRF 缺省权重 0.0、无通道 fallback；
   `tests/parity_hybrid.py`（14 变体：plain/k8/weights/scope/use_schema/norecord/rerank）全绿。
+- SQLite 连接设 `synchronous=NORMAL`（WAL 下安全；断电可能丢最近事务、库不损坏）。
 - `gate_score` 未建模进 `Item` 结构体；桥面 `get_item` 经直读库补齐该列（键集与
   Python `_row(SELECT *)` 对齐）。
 
