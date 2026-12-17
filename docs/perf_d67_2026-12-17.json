@@ -1,0 +1,50 @@
+{
+  "open_ms": 41.4,
+  "bridge_dir": "C:/Users/41228/AppData/Local/hermes/cache/scratch/rust_new_d67",
+  "n": 3,
+  "get_item": {
+    "min": 0.1,
+    "med": 0.1,
+    "max": 0.1
+  },
+  "query_default": {
+    "min": 199.3,
+    "med": 214.5,
+    "max": 216.7
+  },
+  "query_item_only": {
+    "min": 20.5,
+    "med": 21.7,
+    "max": 22.1
+  },
+  "query_chunk_only": {
+    "min": 147.4,
+    "med": 151.2,
+    "max": 153.6
+  },
+  "query_nocount": {
+    "min": 185.2,
+    "med": 190.0,
+    "max": 192.2
+  },
+  "recall_by_query": {
+    "min": 342.9,
+    "med": 345.9,
+    "max": 362.5
+  },
+  "query_hybrid_v2": {
+    "min": 176.2,
+    "med": 181.5,
+    "max": 187.8
+  },
+  "query_expanded": {
+    "min": 1372.2,
+    "med": 1575.8,
+    "max": 1587.4
+  },
+  "list_items": {
+    "min": 23.5,
+    "med": 23.9,
+    "max": 29.2
+  }
+}

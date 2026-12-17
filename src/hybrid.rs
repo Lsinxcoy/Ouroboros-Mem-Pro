@@ -316,6 +316,9 @@ impl MemoryCore {
             for (key, v) in m { if let Some(f) = v.as_f64() { w.insert(key.clone(), f); } }
         }
         let schema_on = use_schema.unwrap_or_else(|| self.slot_bool_pub("schema_retrieval_enabled", false));
+        let timings_on = opts.return_meta && self.slot_bool_pub("perf_timings_enabled", false);
+        let t0 = std::time::Instant::now();
+        let (mut embed_ms, mut vector_ms, mut structured_ms, mut graph_ms, mut schema_ms, mut rerank_ms) = (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0);
         let now = crate::now_seconds();
         let mut rankings: Vec<Vec<String>> = Vec::new();
         let mut channel_names: Vec<String> = Vec::new();
@@ -330,7 +333,9 @@ impl MemoryCore {
             f.entry("schema_unit".to_string()).or_insert_with(|| json!(0));
             lo.filters = Some(f);
         }
+        let t_lex = std::time::Instant::now();
         let lexical = query_with(self, q, k.max(16), &lo);
+        let lexical_ms = crate::ms(t_lex.elapsed());
         if !lexical.is_empty() {
             channel_names.push("lexical".into());
             rankings.push(lexical.iter().map(|h| h.item.id.clone()).collect());
@@ -338,11 +343,14 @@ impl MemoryCore {
         }
 
         // 2) vector（宿主注入优先，否则内置精确索引；_active + content_hash 过滤）
+        let t_emb = std::time::Instant::now();
         let qvec = {
             let g = self.intel.embedder.lock().unwrap();
             g.as_ref().map(|e| e.embed(&[q.to_string()]).into_iter().next().unwrap_or_default()).unwrap_or_default()
         };
+        embed_ms = crate::ms(t_emb.elapsed());
         if !qvec.is_empty() {
+            let t_vec = std::time::Instant::now();
             let model_id = {
                 let g = self.intel.embedder.lock().unwrap();
                 g.as_ref().unwrap().spec().model_id.clone()
@@ -395,11 +403,13 @@ impl MemoryCore {
                 channel_names.push("vector".into());
                 rankings.push(vrows.iter().map(|h| h.item.id.clone()).collect());
             }
+            vector_ms = crate::ms(t_vec.elapsed());
         }
 
         // 3) structured（slot + structured 文本子串；schema_on 时跳过）
         let toks: Vec<String> = q.to_lowercase().split_whitespace().map(|s| s.to_string()).collect();
         if !toks.is_empty() && !schema_on {
+            let t_struct = std::time::Instant::now();
             let rows = self.store.with_conn(|c| {
                 crate::store::all_items_filtered(c, false, true, opts.as_of, false, None)
                     .map_err(|e| crate::OuroError::InvalidPayload(e))
@@ -425,11 +435,13 @@ impl MemoryCore {
                 channel_names.push("structured".into());
                 rankings.push(srows.iter().take(k.max(16)).map(|h| h.item.id.clone()).collect());
             }
+            structured_ms = crate::ms(t_struct.elapsed());
         }
 
         // 4) graph（EntityGraph.expand，lexical 前 5 做种子，hops=1）
         let mut grows: Vec<Hit> = Vec::new();
         {
+            let t_graph = std::time::Instant::now();
             let seeds: Vec<String> = lexical.iter().take(5).map(|h| h.item.id.clone()).collect();
             if !seeds.is_empty() {
                 let eg = crate::intelligence::entities::EntityGraph::new(self);
@@ -446,6 +458,7 @@ impl MemoryCore {
                     grows.push(h);
                 }
             }
+            graph_ms = crate::ms(t_graph.elapsed());
         }
         if !grows.is_empty() {
             channel_names.push("graph".into());
@@ -454,6 +467,7 @@ impl MemoryCore {
 
         // 5) schema（use_schema 覆盖；非空才入列并取 schema_retrieval_weight）
         if schema_on {
+            let t_schema = std::time::Instant::now();
             let sh = self.schema_channel(q, k.max(16), opts.as_of, opts.scope.as_deref(), opts.safe, use_schema);
             if !sh.is_empty() {
                 channel_names.push("schema".into());
@@ -470,6 +484,7 @@ impl MemoryCore {
                     }
                 }
             }
+            schema_ms = crate::ms(t_schema.elapsed());
         }
 
         if channel_names.is_empty() {
@@ -491,12 +506,14 @@ impl MemoryCore {
         }
         sort_score_id(&mut out);
         if rerank_flag {
+            let t_rr = std::time::Instant::now();
             // Python parity：rerank=True 且宿主 reranker 有绑定时调用 rerank；无绑定不重排。
             let reranked: Option<Vec<Hit>> = {
                 let g = self.intel.reranker.lock().unwrap();
                 g.as_ref().map(|rr| rr.rerank(q, &out, k))
             };
             if let Some(r) = reranked { out = r; }
+            rerank_ms = crate::ms(t_rr.elapsed());
         }
         out.truncate(k);
         let w_val = serde_json::to_value(&w).unwrap_or_else(|_| json!({}));
@@ -512,9 +529,24 @@ impl MemoryCore {
                 "ids": out.iter().map(|h| h.item.id.clone()).collect::<Vec<_>>(),
             }));
         }
+        let t_ser = std::time::Instant::now();
         let hits_val = Value::Array(out.iter().map(|h| serde_json::to_value(h).unwrap()).collect());
+        let serialize_ms = crate::ms(t_ser.elapsed());
         if opts.return_meta {
-            json!({"hits": hits_val, "recall_id": rid, "channels": channel_names, "weights": w_val})
+            let mut meta = json!({"hits": hits_val, "recall_id": rid, "channels": channel_names, "weights": w_val});
+            if timings_on {
+                if let Some(m) = meta.as_object_mut() {
+                    m.insert("timings".into(), json!({
+                        "channels": {
+                            "lexical_ms": lexical_ms, "embed_ms": embed_ms, "vector_ms": vector_ms,
+                            "structured_ms": structured_ms, "graph_ms": graph_ms, "schema_ms": schema_ms,
+                            "rerank_ms": rerank_ms, "serialize_ms": serialize_ms,
+                        },
+                        "total_ms": crate::ms(t0.elapsed()),
+                    }));
+                }
+            }
+            meta
         } else {
             hits_val
         }

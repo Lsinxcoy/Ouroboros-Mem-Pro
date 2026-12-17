@@ -175,6 +175,11 @@ pub fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// D7.1：毫秒（3 位小数）供 timings 输出。
+pub(crate) fn ms(d: std::time::Duration) -> f64 {
+    (d.as_secs_f64() * 1_000_000.0).round() / 1000.0
+}
+
 fn new_id(prefix: &str, ts: f64, rand: u64) -> String {
     format!("{}-{}-{:08x}", prefix, ts as i64, (rand ^ (ts.to_bits())) & 0xffff_ffff)
 }
@@ -826,18 +831,32 @@ impl Store {
         f(&guard)
     }
 
+    /// D6.3：单连接事务（unchecked_transaction 避免与 &Connection 的生命周期纠缠）。
+    /// 闭包内禁止再调用 Store::with_conn（同一 Mutex 会自锁）。
+    pub fn with_tx<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.with_conn(|c| {
+            let tx = c.unchecked_transaction()?;
+            let v = f(&tx)?;
+            tx.commit()?;
+            Ok(v)
+        })
+    }
+
     pub fn count_items(&self) -> Result<i64> {
         self.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))?))
     }
 
+    /// D6.3：可在已有事务连接上写 audit（供 with_tx 闭包调用）。
+    pub fn log_on(conn: &Connection, ts: f64, action: &str, target: Option<&str>, detail: &Value) -> Result<()> {
+        conn.execute(
+            "INSERT INTO audit (ts, action, target, detail) VALUES (?1,?2,?3,?4)",
+            params![ts, action, target, serde_json::to_string(detail)?],
+        )?;
+        Ok(())
+    }
+
     pub fn log(&self, ts: f64, action: &str, target: Option<&str>, detail: &Value) -> Result<()> {
-        self.with_conn(|c| {
-            c.execute(
-                "INSERT INTO audit (ts, action, target, detail) VALUES (?1,?2,?3,?4)",
-                params![ts, action, target, serde_json::to_string(detail)?],
-            )?;
-            Ok(())
-        })
+        self.with_conn(|c| Self::log_on(c, ts, action, target, detail))
     }
 }
 
@@ -2383,32 +2402,35 @@ impl MemoryCore {
 
     // ------------------------------------------------------------- ledger
 
-    pub fn ledger_record(&self, rec: &LedgerRecord) -> Result<String> {
+    /// D6.3：可在已有事务连接上写 recall_events（供 with_tx 闭包调用）。
+    pub fn ledger_record_on(c: &Connection, rec: &LedgerRecord) -> Result<String> {
         let q_trunc: String = rec.query.chars().take(500).collect();
         let qhash_full = sha256_hex(&q_trunc);
         let qhash = &qhash_full[..16.min(qhash_full.len())];
         let zero = if rec.zero_result { 1 } else { 0 };
-        self.store.with_conn(|c| {
-            c.execute(
-                "INSERT INTO recall_events (recall_id, ts, query, query_hash, mode, scope, k, n_hits,
-                    selected_ids, scores, used_ids, zero_result, budget_used,
-                    dropped_for_budget, skipped, route_stats, parent_id, policy_id, created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,?15,?16,?17,?2)",
-                params![
-                    rec.recall_id, rec.ts, q_trunc, qhash, rec.mode, rec.scope, rec.k,
-                    rec.selected_ids.len() as i64,
-                    serde_json::to_string(&rec.selected_ids)?,
-                    serde_json::to_string(&rec.scores)?,
-                    rec.used_ids.as_ref().map(serde_json::to_string).transpose()?,
-                    zero,
-                    rec.budget_used,
-                    rec.dropped,
-                    rec.route_stats.as_ref().map(serde_json::to_string).transpose()?,
-                    rec.parent_id, rec.policy_id,
-                ],
-            )?;
-            Ok(rec.recall_id.clone())
-        })
+        c.execute(
+            "INSERT INTO recall_events (recall_id, ts, query, query_hash, mode, scope, k, n_hits,
+                selected_ids, scores, used_ids, zero_result, budget_used,
+                dropped_for_budget, skipped, route_stats, parent_id, policy_id, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,?15,?16,?17,?2)",
+            params![
+                rec.recall_id, rec.ts, q_trunc, qhash, rec.mode, rec.scope, rec.k,
+                rec.selected_ids.len() as i64,
+                serde_json::to_string(&rec.selected_ids)?,
+                serde_json::to_string(&rec.scores)?,
+                rec.used_ids.as_ref().map(serde_json::to_string).transpose()?,
+                zero,
+                rec.budget_used,
+                rec.dropped,
+                rec.route_stats.as_ref().map(serde_json::to_string).transpose()?,
+                rec.parent_id, rec.policy_id,
+            ],
+        )?;
+        Ok(rec.recall_id.clone())
+    }
+
+    pub fn ledger_record(&self, rec: &LedgerRecord) -> Result<String> {
+        self.store.with_conn(|c| Self::ledger_record_on(c, rec))
     }
 
     pub fn ledger_attribute(&self, recall_id: &str, used_ids: &[String]) -> Result<Map<String, Value>> {

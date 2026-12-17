@@ -1042,6 +1042,8 @@ fn long_query(core: &MemoryCore, q: &str) -> bool {
 
 impl MemoryCore {
     pub fn recall(&self, q: &str, k: usize, mode: Option<&str>, opts: &QueryOpts) -> Value {
+        let timings_on = self.slot_bool("perf_timings_enabled", false);
+        let t0 = std::time::Instant::now();
         let q_trim = q.trim();
         let mut req = RecallRequest::default();
         req.q = q.to_string();
@@ -1077,6 +1079,7 @@ impl MemoryCore {
         let qid = format!("Q-{}-{}", now0 as i64, &crate::sha256_hex(&format!("{}{}{}", q, now0, crate::rand_tag()))[..6].to_string());
         req.extras.insert("event_id".into(), json!(qid.clone()));
 
+        let t_strat = std::time::Instant::now();
         let mut res = match run_strategy(self, &req) {
             Ok(r) => r,
             Err(e) => {
@@ -1092,6 +1095,7 @@ impl MemoryCore {
                 RecallResult { hits, meta, text: None }
             }
         };
+        let query_ms = crate::ms(t_strat.elapsed());
         res.meta.entry::<String>("mode".into()).or_insert_with(|| json!(canonical.clone()));
         if !res.meta.contains_key("degraded") { res.meta.insert("degraded".into(), json!(false)); }
         if res.meta.get("actual_source").map(|v| v.is_null()).unwrap_or(true) {
@@ -1125,6 +1129,14 @@ impl MemoryCore {
             policy_id: Some(self.policy_snapshot(&format!("recall:{}", canonical))),
         });
         res.meta.insert("recall_id".into(), json!(qid));
+        if timings_on {
+            let total_ms = crate::ms(t0.elapsed());
+            res.meta.insert("timings".into(), json!({
+                "query_ms": query_ms,
+                "assemble_ms": ((total_ms - query_ms).max(0.0) * 1000.0).round() / 1000.0,
+                "total_ms": total_ms,
+            }));
+        }
         json!({
             "hits": res.hits.iter().map(|h| serde_json::to_value(h).unwrap_or(json!({}))).collect::<Vec<_>>(),
             "meta": Value::Object(res.meta),

@@ -67,11 +67,15 @@ pub struct QueryOutcome {
     pub rerank: Value,
     pub budget_used: i64,
     pub dropped: i64,
+    /// D7.1：slot `perf_timings_enabled` 且 return_meta 时的相位耗时。
+    pub timings: Option<Value>,
 }
 
 impl MemoryCore {
     /// Full query (Python `query` parity). `opts` carries filters as JSON map.
     pub(crate) fn query_core(&self, q: &str, k_in: usize, opts: &QueryOpts) -> Result<QueryOutcome, String> {
+        let timings_on = opts.return_meta && self.slot_bool("perf_timings_enabled", false);
+        let t0 = std::time::Instant::now();
         let now = opts.as_of.unwrap_or_else(crate::now_seconds);
         let track = opts.track.unwrap_or(true);
         let record_event = opts.record_event.unwrap_or(true);
@@ -113,6 +117,7 @@ impl MemoryCore {
             }).map_err(|e| e.to_string())?;
             rows.extend(chunks);
         }
+        let t_load = t0.elapsed();
 
         // scope / share
         if let Some(scope) = &opts.scope {
@@ -181,6 +186,7 @@ impl MemoryCore {
             Some(crate::bm25::CorpusStats::new(&rows.iter().map(|r| r.content.clone()).collect::<Vec<_>>()))
         } else { None };
         let mut hits = crate::retrieval::score_items_ex(q, &rows, now, &Weights::default(), &utils, stats.as_ref());
+        let t_score = t0.elapsed();
 
         // rerank (candidate-only)
         let mut rerank_meta = Value::Null;
@@ -333,13 +339,15 @@ impl MemoryCore {
             });
         }
 
+        let t_post = t0.elapsed();
         let qid = opts.event_id.clone().unwrap_or_else(|| crate::new_public_id("Q", now));
         let mode_str = opts.event_mode.clone().unwrap_or_else(|| "query".to_string());
-        if record_event && self.slot_bool("recall_events", true) {
-            let route_stats = if opts.fusion.as_deref() == Some("rrf") {
-                self.last_route_meta()
-            } else { None };
-            let _ = self.ledger_record(&crate::LedgerRecord {
+        let ledger_on = record_event && self.slot_bool("recall_events", true);
+        let route_stats = if ledger_on && opts.fusion.as_deref() == Some("rrf") {
+            self.last_route_meta()
+        } else { None };
+        let ledger_rec = if ledger_on {
+            Some(crate::LedgerRecord {
                 recall_id: qid.clone(), ts: now, query: q.to_string(),
                 mode: mode_str.clone(), scope: opts.scope.clone(), k: k as i64,
                 selected_ids: out.iter().map(|h| h.item.id.clone()).collect(),
@@ -348,13 +356,22 @@ impl MemoryCore {
                 budget_used: Some(budget_used), dropped: dropped_for_budget,
                 route_stats, parent_id: None,
                 policy_id: Some(self.policy_snapshot(&mode_str)),
-            });
-        }
+            })
+        } else { None };
 
-        // track: touch delivered hits + utility retrieved increments (throttled persist)
-        let mut util_now = utils;
-        if track {
-            self.store.with_conn(|c| {
+        // D6.3：查询尾写（ledger + track touch + audit log×2）合并为单事务。
+        let log_query = json!({
+            "q": q.chars().take(80).collect::<String>(), "k": k,
+            "hits": hits.len().min(k) as i64, "levels": levels, "query_id": qid,
+            "consumed": out.iter().map(|h| h.item.id.clone()).collect::<Vec<_>>(),
+            "safe": opts.safe, "scope": opts.scope,
+        });
+        let log_consume = json!({
+            "query_id": qid, "ids": out.iter().map(|h| h.item.id.clone()).collect::<Vec<_>>(),
+        });
+        let tx_res = self.store.with_tx(|c| {
+            if let Some(rec) = &ledger_rec { let _ = Self::ledger_record_on(c, rec); }
+            if track {
                 for h in &out {
                     if h.item.kind == "chunk" { continue; }
                     let _ = c.execute(
@@ -362,8 +379,16 @@ impl MemoryCore {
                         rusqlite::params![now, h.item.importance, h.item.id],
                     );
                 }
-                Ok(())
-            }).ok();
+            }
+            let _ = crate::Store::log_on(c, now, "query", None, &log_query);
+            let _ = crate::Store::log_on(c, now, "consume", None, &log_consume);
+            Ok(())
+        });
+        let _ = tx_res;
+
+        // track: utility retrieved increments（CPU / 侧车文件，不占事务）
+        let mut util_now = utils;
+        if track {
             for h in &out {
                 let rec = util_now.entry(h.item.id.clone()).or_insert(UtilityRec { retrieved: 0, helpful: 0 });
                 rec.retrieved += 1;
@@ -401,28 +426,31 @@ impl MemoryCore {
             trace_id = Some(tid);
         }
 
-        let _ = self.store.log(now, "query", None, &json!({
-            "q": q.chars().take(80).collect::<String>(), "k": k,
-            "hits": hits.len().min(k) as i64, "levels": levels, "query_id": qid,
-            "consumed": out.iter().map(|h| h.item.id.clone()).collect::<Vec<_>>(),
-            "safe": opts.safe, "scope": opts.scope,
-        }));
-        let _ = self.store.log(now, "consume", None, &json!({
-            "query_id": qid, "ids": out.iter().map(|h| h.item.id.clone()).collect::<Vec<_>>(),
-        }));
-
         if track && expand > 0 {
             let ids: Vec<String> = out.iter().map(|h| h.item.id.clone()).collect();
             let _ = self.reinforce_refs(&ids);
         }
 
+        let t_ledger = t0.elapsed();
+        let timings = if timings_on {
+            Some(json!({
+                "load_ms": crate::ms(t_load),
+                "score_ms": crate::ms(t_score.saturating_sub(t_load)),
+                "post_ms": crate::ms(t_post.saturating_sub(t_score)),
+                "ledger_ms": crate::ms(t_ledger.saturating_sub(t_post)),
+                "total_ms": crate::ms(t_ledger),
+            }))
+        } else { None };
+
         Ok(QueryOutcome {
             hits: out, quarantine, vetoed_ids, query_id: qid, trace_id,
             plan: plan_json, rerank: rerank_meta, budget_used, dropped: dropped_for_budget,
+            timings,
         })
     }
 
     pub fn query_full(&self, q: &str, k_in: usize, opts: &QueryOpts) -> Result<Value, String> {
+        let t_full = std::time::Instant::now();
         let o = self.query_core(q, k_in, opts)?;
         if opts.return_meta {
             let neg: Vec<Value> = o.hits.iter()
@@ -432,13 +460,23 @@ impl MemoryCore {
                 .map(|h| serde_json::to_value(h).unwrap()).collect();
             let quar: Vec<Value> = o.quarantine.iter()
                 .map(|it| serde_json::to_value(it).unwrap()).collect();
-            return Ok(json!({
+            let mut meta = json!({
                 "hits": o.hits, "quarantine": quar, "negative_evidence": neg,
                 "vetoed": vetoed, "query_id": o.query_id, "recall_id": o.query_id,
                 "trace_id": o.trace_id, "safe": opts.safe, "scope": opts.scope,
                 "plan": o.plan, "budget_used": o.budget_used,
                 "dropped_for_budget": o.dropped, "rerank": o.rerank,
-            }));
+            });
+            if let Some(mut tv) = o.timings {
+                if let Some(m) = tv.as_object_mut() {
+                    let full_ms = crate::ms(t_full.elapsed());
+                    let core_total = m.get("total_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    m.insert("serialize_ms".into(), json!(((full_ms - core_total).max(0.0) * 1000.0).round() / 1000.0));
+                    m.insert("full_ms".into(), json!(full_ms));
+                }
+                if let Some(m) = meta.as_object_mut() { m.insert("timings".into(), tv); }
+            }
+            return Ok(meta);
         }
         Ok(Value::Array(o.hits.iter().map(|h| serde_json::to_value(h).unwrap()).collect()))
     }
