@@ -1,0 +1,50 @@
+{
+  "open_ms": 1784.0,
+  "bridge_dir": "C:/Users/41228/AppData/Local/hermes/cache/scratch/rust_new_p4",
+  "n": 2,
+  "get_item": {
+    "min": 0.1,
+    "med": 0.1,
+    "max": 0.1
+  },
+  "query_default": {
+    "min": 257.3,
+    "med": 260.2,
+    "max": 263.2
+  },
+  "query_item_only": {
+    "min": 22.7,
+    "med": 23.5,
+    "max": 24.3
+  },
+  "query_chunk_only": {
+    "min": 172.5,
+    "med": 172.6,
+    "max": 172.7
+  },
+  "query_nocount": {
+    "min": 206.8,
+    "med": 220.7,
+    "max": 234.5
+  },
+  "recall_by_query": {
+    "min": 381.9,
+    "med": 385.7,
+    "max": 389.4
+  },
+  "query_hybrid_v2": {
+    "min": 189.5,
+    "med": 194.6,
+    "max": 199.7
+  },
+  "query_expanded": {
+    "min": 1457.7,
+    "med": 1545.7,
+    "max": 1633.6
+  },
+  "list_items": {
+    "min": 28.1,
+    "med": 28.9,
+    "max": 29.6
+  }
+}

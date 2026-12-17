@@ -22,8 +22,9 @@ fn hits_from_value(v: &Value) -> Vec<Hit> {
 }
 
 fn query_with(core: &MemoryCore, q: &str, k: usize, o: &QueryOpts) -> Vec<Hit> {
-    match core.query_full(q, k, o) {
-        Ok(v) => hits_from_value(&v),
+    // D4：直取 Vec<Hit>，不再走 query_full 的 Value 往返。
+    match core.query_core(q, k, o) {
+        Ok(out) => out.hits,
         Err(_) => Vec::new(),
     }
 }

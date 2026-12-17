@@ -18,13 +18,38 @@ fn py_err(e: impl std::fmt::Display) -> PyErr {
 }
 
 #[cfg(feature = "python")]
+fn value_to_py(py: Python<'_>, v: &Value) -> PyObject {
+    // D4：原生 PyO3 递归转换（替代 serde_json::to_string + python json.loads 往返）。
+    // 类型契约：Null→None, Bool→bool, i64/u64→int, f64→float, String→str, Array→list, Object→dict。
+    use pyo3::types::{PyDict, PyList};
+    use pyo3::IntoPyObject;
+    match v {
+        Value::Null => py.None(),
+        Value::Bool(b) => b.into_pyobject(py).map(|x| x.to_owned().into_any().unbind()).unwrap_or_else(|_| py.None()),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.into_pyobject(py).map(|x| x.into_any().unbind()).unwrap_or_else(|_| py.None())
+            } else if let Some(u) = n.as_u64() {
+                u.into_pyobject(py).map(|x| x.into_any().unbind()).unwrap_or_else(|_| py.None())
+            } else {
+                n.as_f64().unwrap_or(0.0).into_pyobject(py).map(|x| x.into_any().unbind()).unwrap_or_else(|_| py.None())
+            }
+        }
+        Value::String(s) => s.into_pyobject(py).map(|x| x.into_any().unbind()).unwrap_or_else(|_| py.None()),
+        Value::Array(a) => PyList::new(py, a.iter().map(|x| value_to_py(py, x)))
+            .map(|l| l.into_any().unbind()).unwrap_or_else(|_| py.None()),
+        Value::Object(m) => {
+            let d = PyDict::new(py);
+            for (k, x) in m { let _ = d.set_item(k, value_to_py(py, x)); }
+            d.into_any().unbind()
+        }
+    }
+}
+
+#[cfg(feature = "python")]
 fn to_py_value(py: Python<'_>, v: &Value) -> PyObject {
-    // P2-7: 桥层永不 panic——json 导入/解析失败回退 PyNone 而非 expect。
-    let txt = serde_json::to_string(v).unwrap_or_else(|_| "null".into());
-    let Ok(json_mod) = py.import("json") else { return py.None() };
-    json_mod.call_method1("loads", (txt,))
-        .map(|o| o.unbind())
-        .unwrap_or_else(|_| py.None())
+    // P2-7: 桥层永不 panic。
+    value_to_py(py, v)
 }
 
 #[cfg(feature = "python")]
@@ -253,7 +278,9 @@ impl PyMemoryCore {
     #[pyo3(signature = (q, k=8, **kwargs))]
     fn query(&self, py: Python<'_>, q: String, k: usize, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
         let o = query_opts_from_kwargs(kwargs);
-        match self.core().query_full(&q, k, &o) {
+        // P4 / D5.1：纯 Rust 段释放 GIL，避免一次查询把整个 gateway 的其他线程堵住。
+        let res = py.allow_threads(|| self.core().query_full(&q, k, &o));
+        match res {
             Ok(v) => Ok(to_py_value(py, &v)),
             Err(e) => Err(py_err(e)),
         }
@@ -268,7 +295,7 @@ impl PyMemoryCore {
             if let Some(u) = opt_str(kw, "unit") { o.unit = u; }
             if let Some(b) = opt_bool(kw, "safe") { o.safe = b; }
         }
-        let v = self.core().recall(q, k, mode, &o);
+        let v = py.allow_threads(|| self.core().recall(q, k, mode, &o));
         // Plugin expects object with .hits/.meta/.text (attribute access).
         let hits = v.get("hits").cloned().unwrap_or(json!([]));
         let meta = v.get("meta").cloned().unwrap_or(json!({}));
@@ -302,7 +329,7 @@ impl PyMemoryCore {
         let use_schema = kwargs.and_then(|kw| opt_bool(kw, "use_schema"));
         let rerank_flag = kwargs.and_then(|kw| opt_bool(kw, "rerank")).unwrap_or(false);
         let record_event = kwargs.and_then(|kw| opt_bool(kw, "record_event")).unwrap_or(true);
-        let v = self.core().query_hybrid_v2_surf(&q, k, &o, weights.as_ref(), use_schema, rerank_flag, record_event);
+        let v = py.allow_threads(|| self.core().query_hybrid_v2_surf(&q, k, &o, weights.as_ref(), use_schema, rerank_flag, record_event));
         Ok(to_py_value(py, &v))
     }
 
@@ -561,7 +588,7 @@ impl PyMemoryCore {
     fn query_ex(&self, py: Python<'_>, q: String, k: usize, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyObject> {
         let mut o = query_opts_from_kwargs(kwargs);
         o.return_meta = true;
-        match self.core().query_ex_full(&q, k, &o) {
+        match py.allow_threads(|| self.core().query_ex_full(&q, k, &o)) {
             Ok(v) => Ok(to_py_value(py, &v)),
             Err(e) => Err(py_err(e)),
         }
@@ -580,7 +607,7 @@ impl PyMemoryCore {
             let s = json_mod.call_method1("dumps", (item,)).ok()?.extract::<String>().ok()?;
             serde_json::from_str::<Value>(&s).ok()
         });
-        let v = self.core().query_hybrid_surf(&q, k, &o, return_meta, fresh_quota, rw.as_ref());
+        let v = py.allow_threads(|| self.core().query_hybrid_surf(&q, k, &o, return_meta, fresh_quota, rw.as_ref()));
         Ok(to_py_value(py, &v))
     }
 
@@ -597,7 +624,7 @@ impl PyMemoryCore {
             serde_json::from_str::<Value>(&s).ok()
         });
         let o = query_opts_from_kwargs(kwargs);
-        let hits = self.core().query_expanded_surf(&q, k, &o, expansion_limit, max_df_ratio, gate.as_ref());
+        let hits = py.allow_threads(|| self.core().query_expanded_surf(&q, k, &o, expansion_limit, max_df_ratio, gate.as_ref()));
         let v = serde_json::to_value(&hits).map_err(|e| py_err(e))?;
         Ok(to_py_value(py, &v))
     }
@@ -607,7 +634,7 @@ impl PyMemoryCore {
         let o = query_opts_from_kwargs(kwargs);
         let chans: Vec<String> = channels.unwrap_or_else(|| vec!["item".into(), "chunk".into()]);
         let refs: Vec<&str> = chans.iter().map(|s| s.as_str()).collect();
-        match self.core().query_fused_surf(&q, &refs, k, &o) {
+        match py.allow_threads(|| self.core().query_fused_surf(&q, &refs, k, &o)) {
             Ok(hits) => {
                 let v = serde_json::to_value(&hits).map_err(|e| py_err(e))?;
                 Ok(to_py_value(py, &v))

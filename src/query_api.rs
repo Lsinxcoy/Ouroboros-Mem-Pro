@@ -56,9 +56,22 @@ fn tax_match(item: &Item, key: &str, want: &Value) -> bool {
     }
 }
 
+/// D4：query_full 的内部结果（Vec<Hit> 直通，不再进 serde_json::Value 往返）。
+pub struct QueryOutcome {
+    pub hits: Vec<Hit>,
+    pub quarantine: Vec<Item>,
+    pub vetoed_ids: HashSet<String>,
+    pub query_id: String,
+    pub trace_id: Option<String>,
+    pub plan: Value,
+    pub rerank: Value,
+    pub budget_used: i64,
+    pub dropped: i64,
+}
+
 impl MemoryCore {
     /// Full query (Python `query` parity). `opts` carries filters as JSON map.
-    pub fn query_full(&self, q: &str, k_in: usize, opts: &QueryOpts) -> Result<Value, String> {
+    pub(crate) fn query_core(&self, q: &str, k_in: usize, opts: &QueryOpts) -> Result<QueryOutcome, String> {
         let now = opts.as_of.unwrap_or_else(crate::now_seconds);
         let track = opts.track.unwrap_or(true);
         let record_event = opts.record_event.unwrap_or(true);
@@ -403,23 +416,31 @@ impl MemoryCore {
             let _ = self.reinforce_refs(&ids);
         }
 
+        Ok(QueryOutcome {
+            hits: out, quarantine, vetoed_ids, query_id: qid, trace_id,
+            plan: plan_json, rerank: rerank_meta, budget_used, dropped: dropped_for_budget,
+        })
+    }
+
+    pub fn query_full(&self, q: &str, k_in: usize, opts: &QueryOpts) -> Result<Value, String> {
+        let o = self.query_core(q, k_in, opts)?;
         if opts.return_meta {
-            let neg: Vec<Value> = out.iter()
+            let neg: Vec<Value> = o.hits.iter()
                 .filter(|h| h.item.negative || h.item.polarity == -1)
                 .map(|h| serde_json::to_value(h).unwrap()).collect();
-            let vetoed: Vec<Value> = out.iter().filter(|h| vetoed_ids.contains(&h.item.id))
+            let vetoed: Vec<Value> = o.hits.iter().filter(|h| o.vetoed_ids.contains(&h.item.id))
                 .map(|h| serde_json::to_value(h).unwrap()).collect();
-            let quar: Vec<Value> = quarantine.iter()
+            let quar: Vec<Value> = o.quarantine.iter()
                 .map(|it| serde_json::to_value(it).unwrap()).collect();
             return Ok(json!({
-                "hits": out, "quarantine": quar, "negative_evidence": neg,
-                "vetoed": vetoed, "query_id": qid, "recall_id": qid,
-                "trace_id": trace_id, "safe": opts.safe, "scope": opts.scope,
-                "plan": plan_json, "budget_used": budget_used,
-                "dropped_for_budget": dropped_for_budget, "rerank": rerank_meta,
+                "hits": o.hits, "quarantine": quar, "negative_evidence": neg,
+                "vetoed": vetoed, "query_id": o.query_id, "recall_id": o.query_id,
+                "trace_id": o.trace_id, "safe": opts.safe, "scope": opts.scope,
+                "plan": o.plan, "budget_used": o.budget_used,
+                "dropped_for_budget": o.dropped, "rerank": o.rerank,
             }));
         }
-        Ok(Value::Array(out.iter().map(|h| serde_json::to_value(h).unwrap()).collect()))
+        Ok(Value::Array(o.hits.iter().map(|h| serde_json::to_value(h).unwrap()).collect()))
     }
 
     pub fn query_ex_full(&self, q: &str, k: usize, opts: &QueryOpts) -> Result<Value, String> {
