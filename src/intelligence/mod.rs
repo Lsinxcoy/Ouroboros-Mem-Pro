@@ -346,6 +346,27 @@ impl MemoryCore {
         } else {
             item_ids.iter().filter_map(|i| self.get_item(i).ok().flatten()).collect()
         };
+        // D6.1（槽 index_skip_unchanged，默认关）：跳过 content_hash 未变的已向量化条目。
+        let skip_unchanged = self.slot_bool_pub("index_skip_unchanged", false);
+        let mut skipped = 0i64;
+        let items: Vec<crate::Item> = if skip_unchanged {
+            let existing: std::collections::HashMap<String, String> = self.store.with_conn(|c| {
+                let mut m = std::collections::HashMap::new();
+                if let Ok(mut st) = c.prepare_cached("SELECT item_id, content_hash FROM item_vectors WHERE model_id=?1") {
+                    if let Ok(mut rs) = st.query(rusqlite::params![&mid]) {
+                        while let Ok(Some(r)) = rs.next() {
+                            let id: String = r.get(0).unwrap_or_default();
+                            if let Ok(Some(h)) = r.get::<_, Option<String>>(1) { m.insert(id, h); }
+                        }
+                    }
+                }
+                Ok(m)
+            }).unwrap_or_default();
+            items.into_iter().filter(|it| {
+                let same = !it.hash.is_empty() && existing.get(&it.id).map(|h| h == &it.hash).unwrap_or(false);
+                if same { skipped += 1; false } else { true }
+            }).collect()
+        } else { items };
         let mut indexed = 0i64;
         let mut idx = 0usize;
         let now = crate::now_seconds();
@@ -389,7 +410,11 @@ impl MemoryCore {
             }
             idx = end;
         }
-        json!({"indexed": indexed, "model_id": mid})
+        if skip_unchanged {
+            json!({"indexed": indexed, "skipped": skipped, "model_id": mid})
+        } else {
+            json!({"indexed": indexed, "model_id": mid})
+        }
     }
 
     pub fn ingest_turn(
