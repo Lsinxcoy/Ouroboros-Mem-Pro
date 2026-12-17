@@ -1,0 +1,50 @@
+{
+  "open_ms": 44.7,
+  "bridge_dir": "C:/Users/41228/AppData/Local/hermes/plugins/ouroboros-mem/rust_engine",
+  "n": 3,
+  "get_item": {
+    "min": 0.1,
+    "med": 0.1,
+    "max": 0.2
+  },
+  "query_default": {
+    "min": 225.3,
+    "med": 246.8,
+    "max": 287.1
+  },
+  "query_item_only": {
+    "min": 24.6,
+    "med": 24.8,
+    "max": 25.2
+  },
+  "query_chunk_only": {
+    "min": 170.8,
+    "med": 182.5,
+    "max": 188.7
+  },
+  "query_nocount": {
+    "min": 226.1,
+    "med": 228.4,
+    "max": 233.5
+  },
+  "recall_by_query": {
+    "min": 426.1,
+    "med": 429.6,
+    "max": 439.3
+  },
+  "query_hybrid_v2": {
+    "min": 202.5,
+    "med": 216.5,
+    "max": 226.2
+  },
+  "query_expanded": {
+    "min": 1713.5,
+    "med": 1718.9,
+    "max": 1764.8
+  },
+  "list_items": {
+    "min": 27.3,
+    "med": 28.6,
+    "max": 30.9
+  }
+}
