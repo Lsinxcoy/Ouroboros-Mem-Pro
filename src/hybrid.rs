@@ -318,7 +318,7 @@ impl MemoryCore {
         let schema_on = use_schema.unwrap_or_else(|| self.slot_bool_pub("schema_retrieval_enabled", false));
         let timings_on = opts.return_meta && self.slot_bool_pub("perf_timings_enabled", false);
         let t0 = std::time::Instant::now();
-        let (mut embed_ms, mut vector_ms, mut structured_ms, mut graph_ms, mut schema_ms, mut rerank_ms) = (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut vector_ms, mut structured_ms, mut schema_ms, mut rerank_ms) = (0.0f64, 0.0, 0.0, 0.0);
         let now = crate::now_seconds();
         let mut rankings: Vec<Vec<String>> = Vec::new();
         let mut channel_names: Vec<String> = Vec::new();
@@ -348,7 +348,7 @@ impl MemoryCore {
             let g = self.intel.embedder.lock().unwrap();
             g.as_ref().map(|e| e.embed(&[q.to_string()]).into_iter().next().unwrap_or_default()).unwrap_or_default()
         };
-        embed_ms = crate::ms(t_emb.elapsed());
+        let embed_ms = crate::ms(t_emb.elapsed());
         if !qvec.is_empty() {
             let t_vec = std::time::Instant::now();
             let model_id = {
@@ -440,6 +440,7 @@ impl MemoryCore {
 
         // 4) graph（EntityGraph.expand，lexical 前 5 做种子，hops=1）
         let mut grows: Vec<Hit> = Vec::new();
+        let graph_ms;
         {
             let t_graph = std::time::Instant::now();
             let seeds: Vec<String> = lexical.iter().take(5).map(|h| h.item.id.clone()).collect();
